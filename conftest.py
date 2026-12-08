@@ -47,9 +47,9 @@ def pytest_runtest_makereport(item, call):
         _counts["run"] += 1
         if not ids:
             _untagged.add(item.nodeid)
-    if not ids:
-        return
-    _requirements[item.nodeid] = ids
+    # Tests without a requirement tag (characterizations of known limits, documentation and
+    # trace checks) are listed under "(no requirement)", so the trace shows every test that ran
+    _requirements[item.nodeid] = ids or ["(no requirement)"]
     previous = _outcomes.get(item.nodeid, "passed")
     current = report.outcome if report.when == "call" or report.outcome != "passed" else "passed"
     _outcomes[item.nodeid] = max(previous, current, key=_RANK.__getitem__)

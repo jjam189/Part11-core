@@ -6,7 +6,7 @@ administrator can; against that threat the design aims for detection rather than
 prevention, as described under "Verification" and in REQUIREMENTS.md, "Known limits".
 
 **Status:** increments 1 to 3 of 8 (audit trail, versioned records, identity, electronic
-signatures), plus the 0.4.0 to 0.9.0 audit and red-team hardening. **Not validated; not for GMP use.**
+signatures), plus the 0.4.0 to 0.10.0 audit and red-team hardening. **Not validated; not for GMP use.**
 See [docs/PART11_MATRIX.md](docs/PART11_MATRIX.md) for the clause-by-clause status.
 
 ## What it provides
@@ -38,7 +38,7 @@ empty list when everything is intact.
 | `integrity.verify_chain_independently(conn)` | The same, recomputed in Python, so a replaced database verifier cannot hide anything. |
 | `anchors.verify_anchors(conn, store.load())` | Any rewrite of history up to the most recent external anchor. |
 | `review.verify_records(conn)` | Live data that differs from its audited state, unaudited rows, hard-deleted records, and signatures that do not match their audit entries or the audited record content. (A signature the schema owner writes together with a consistent audit entry is not detectable inside the database; see REQUIREMENTS.md, Known limits.) |
-| `review.verify_controls(conn)` | Missing or weakened triggers; regulated tables that break the regulated-table rules (below); structure changed outside change control; renames; cached catalog flags that no longer match the catalog; built-in functions, operators, casts or types that differ from their audited baseline; privileges beyond the allowlist (table, column, function, schema and default privileges, and the attributes of roles holding `part11_app`); unpinned or STRICT functions; configuration that differs from its audited state; invalid settings. |
+| `review.verify_controls(conn)` | Missing or weakened triggers; regulated tables that break the regulated-table rules (below); structure changed outside change control; renames; cached catalog flags that no longer match the catalog; built-in functions, operators, casts or types that differ from their audited baseline (while they do, the rules are not checked and that is reported); foreign keys with dangling references; defaults that start sessions in replication mode; signatures whose meaning is no longer configured; privileges beyond the allowlist (table, column, function, schema and default privileges, and the attributes of roles holding `part11_app`); unpinned or STRICT functions; configuration that differs from its audited state; invalid settings. |
 | `integrity.verify_function_integrity(conn)` | Any core database function replaced, altered, added or removed, against the manifest shipped in the package. |
 | `integrity.verify_migration_ledger(conn)` | A migration ledger that does not match the migrations shipped with this version. |
 
@@ -60,9 +60,12 @@ python -m part11core verify --dsn "$PART11_DSN" --anchors anchors.jsonl   # exit
 python -m part11core anchor --dsn "$PART11_DSN" --anchors anchors.jsonl   # append the chain head
 ```
 
-`verify` waits at most 30 seconds for any lock and 15 minutes for any one check
-(`--lock-timeout`, `--statement-timeout`); a check that cannot finish exits with status 2
-instead of hanging. It sets its own isolation level, so the database's default does not matter.
+`verify` waits at most 30 seconds for any lock, 15 minutes for any one database statement
+(each regulated table is checked in its own statement) and 60 minutes for the whole run
+(`--lock-timeout`, `--statement-timeout`, `--deadline`), and its connection uses a connect
+timeout and TCP keepalives, so a stalled network or proxy cannot keep it waiting. A check that
+cannot finish, or an option it cannot use, exits with status 2. It sets its own isolation
+level, so the database's default does not matter.
 
 ## DDL change control
 
@@ -90,8 +93,15 @@ Change control also refuses some changes outright, even when attributed:
   run inside an attributed transaction; use the ordinary form inside an audited transaction).
   Only the command itself counts: the word in a comment, a quoted name or a string is ignored.
 
-Schema changes in `pg_catalog`, to sequences owned by regulated tables and to statistics
-objects on them need attribution and are audited in the same way.
+Columns of a regulated table cannot be renamed (P1303): add a new column, copy the values
+with audited updates, and drop the old one. While the built-in functions and operators differ
+from their audited baseline, schema changes to regulated tables are refused (P1309). No
+default operator class for a built-in type may be added while regulated tables exist.
+
+Schema changes in `pg_catalog`, to the core schema itself, to statistics objects on regulated
+tables and to sequences that feed a regulated table's defaults (owned by it or not) need
+attribution and are audited in the same way. In a database that holds regulated tables,
+dropping any statistics object needs attribution.
 
 The three event triggers behind this need a superuser to install. If migrations run as a
 non-superuser, `verify_controls` reports them missing until a superuser installs them:
@@ -129,21 +139,40 @@ applied at registration, to every schema change, and by `verify_controls`:
 - Constraints, defaults, generated columns, index expressions and index predicates may use
   only functions on an allowlist of immutable built-ins (type conversions, and string,
   numeric, date and time, array-length and jsonb functions such as `lower`, `btrim`, `round`,
-  `date_trunc`, `timezone` and `jsonb_typeof`), immutable built-in operators, the column types
-  above (and arrays of them) and built-in collations. The only other functions allowed are the
+  `date_trunc`, `timezone` and `jsonb_typeof`), immutable built-in operators and built-in
+  collations. Types in expressions: `bool`, `int2`, `int4`, `int8`, `numeric`, `float4`,
+  `float8`, `text`, `varchar`, `bpchar`, `"char"`, `name`, `date`, `timestamp`, `timestamptz`,
+  `interval`, `uuid`, `jsonb` and `jsonpath`. Arrays of these are allowed too. The types that
+  are not column types carry intermediate values only (for example `random()` or
+  `taken_at + interval '7 days'` on a `timestamp` column). `position` and `SIMILAR TO` are
+  allowed like their equivalents.
+- Column defaults (not generated columns) may also use allowlisted built-ins whatever their
+  volatility, and SQL value functions such as `CURRENT_DATE` and `CURRENT_USER`, because the
+  value written is audited. Everywhere else (constraints, generated columns, index
+  expressions and predicates, policies, trigger conditions), these are refused, `age` on
+  `timestamptz` is refused, and `AT TIME ZONE` (timezone) and three-argument `date_trunc` are
+  allowed only with a constant full zone name such as `'America/New_York'`, or `'UTC'`: a zone
+  abbreviation such as `'EST'` depends on the session. The only other functions allowed are the
   value generators `now`, `statement_timestamp`, `transaction_timestamp`, `clock_timestamp`,
   `nextval`, `gen_random_uuid`, `random` and `timeofday`, normally in defaults. Subqueries, row
   comparisons, XML, domain coercions and text conversions whose result depends on session
   settings (date and time, interval or floating-point text) are refused. The refusal message
   names anything not on the list; the allowlist is in migration 009.
-- Statistics objects may cover plain columns only, and every index must be valid.
-- No triggers other than the core's own, and no rewrite rules.
+- Statistics objects may cover plain columns only, every index must be valid, and a unique
+  index must enforce uniqueness immediately unless its constraint is deferrable.
+- No triggers other than the core's own and PostgreSQL's enabled foreign key triggers, and no
+  rewrite rules. `id` cannot be a generated column.
+- No default operator class for a built-in type that is not built in, anywhere in the
+  database (comparisons such as `GREATEST` use it without naming it).
+
+Each refusal names the constraint, default, index, policy or trigger it is in.
 - A jsonb value may not be the JSON literal `null` (P1111), because the audit trail could not
   tell it from SQL NULL. Store SQL NULL instead.
 
 Registration runs only in READ COMMITTED (P1306). It resets the table's privileges to what
-`part11_app` needs; grant read access to any other role again afterwards, as an attributed
-change. `verify_controls` accepts SELECT for other roles.
+`part11_app` needs; grant read access to any other role again afterwards. Grants are not
+audited (record them under your change control); `verify_controls` checks them against the
+privilege allowlist, which accepts SELECT for other roles.
 
 ## Signing a record
 
@@ -191,9 +220,11 @@ part11 = Part11(validator=TokenValidator(config), dsn=APP_DSN)
 import psycopg
 from part11core import apply_migrations, audited_transaction, verify_audit_chain
 
-# Once, as the schema owner. Registration is an attributed change, made before any data
-# is written to the table:
-with psycopg.connect(OWNER_DSN, autocommit=True) as owner:
+# Once, as the schema owner. The owner role cannot log in (Deployment requirements): an
+# administrator connects and assumes it, and the session is captured by database audit
+# logging. Registration is an attributed change, made before any data is written:
+with psycopg.connect(ADMIN_DSN, autocommit=True) as owner:
+    owner.execute(f'SET ROLE "{OWNER_ROLE}"')
     apply_migrations(owner)
     with audited_transaction(owner, actor="dba@client.example",
                              reason="CC-2026-001: register the EM results table"):
@@ -217,19 +248,30 @@ with psycopg.connect(APP_DSN, autocommit=True) as conn:
 ## Deployment requirements
 
 The software controls assume a deployment that does its part. Each item below is checked in
-client validation. `verify_deployment` reports two of them from inside the database (a
-superuser schema owner, and a schema owner that can log in); `verify_controls` reports the
-privilege items; the rest can be checked only outside the database.
+client validation. `verify_deployment` reports three of them from inside the database (a
+superuser schema owner, a schema owner that can log in, and a missing `part11_verify` role);
+`verify_controls` reports the privilege items; the migration runner refuses an unsupported
+PostgreSQL version or database encoding; the rest can be checked only outside the database.
 
 - **Supported versions:** PostgreSQL 16 only (the shipped function manifest is tied to its
   catalog output) and Python 3.11 or later. Upgrades are supported from 0.7.0 onward; an
   earlier installation is reinstalled, not upgraded.
+- **Prepared transactions:** `max_prepared_transactions = 0`. A transaction prepared inside an
+  audited block would hold the audit-trail lock after its session ends. `verify_deployment`
+  warns if prepared transactions are enabled or open.
+- **Database encoding:** UTF8. The migration runner refuses any other encoding, because the
+  database and the library must apply the same character rules.
+- **Clock:** the database server's clock synchronized to a trusted time source (NTP or the
+  cloud provider's time service). Audit and signature timestamps come from it.
 - **Roles:** a dedicated NOLOGIN schema-owner role, assumed only through audited break-glass
   `SET ROLE`; a separate application login role in `part11_app` that is not a superuser, cannot
   create roles and does not bypass row security; a separate login role in `part11_verify` for
   scheduled verification. Migration 009 creates `part11_verify` when the migration role can
   create roles; otherwise a role administrator creates it (`CREATE ROLE part11_verify
-  NOLOGIN`) and the schema owner then runs `SELECT part11.grant_verification_role()`. `verify_deployment` warns if it is missing. Grant `part11_app`
+  NOLOGIN`) and the schema owner then runs `SELECT part11.grant_verification_role()`.
+  `verify_deployment` warns if it is missing. Set `idle_in_transaction_session_timeout` on
+  every login role that can read regulated tables (reporting roles included): a schema change
+  waits for their open transactions while holding the audit-trail lock. Grant `part11_app`
   USAGE on every schema that holds regulated tables (the `public` schema already has it), and
   set `ALTER ROLE <application login> SET idle_in_transaction_session_timeout = '30s'` so a
   transaction opened outside the audited path cannot hold locks indefinitely.
@@ -245,12 +287,15 @@ privilege items; the rest can be checked only outside the database.
   alerting on any non-zero exit status.
 - **Backups:** physical backups with point-in-time recovery. A logical dump and restore into
   a new database breaks the registry's link to its tables.
-- **Sessions:** audited transactions are abandoned after 30 idle seconds; callers should
-  retry serialization failures, deadlocks and lock timeouts (the API answers 503 with
+- **Sessions:** audited transactions are abandoned after 30 idle seconds and wait at most 30
+  seconds for any lock unless the caller sets `lock_timeout`; callers should retry
+  serialization failures, deadlocks and lock timeouts (the API answers 503 with
   Retry-After, both for signing and for audited writes). Every audited transaction takes one
   global lock, the audit-trail lock, when it begins and holds it until it ends, so keep
-  transactions short: 16,000 rows in one transaction took 4.2 to 4.9 s on two test servers
-  (about 0.26 to 0.31 ms per audited row), and a rebaseline holds the lock for its whole run.
+  transactions short: in development measurements, 16,000 rows in one transaction took 4.2 to
+  4.9 s (about 0.26 to 0.31 ms per audited row; these figures are not part of the test
+  evidence, so measure throughput in the client environment), and a rebaseline holds the lock
+  for its whole run.
   Because audited transactions and signatures take this lock before any other, they queue
   instead of deadlocking. Code that writes outside `audited_transaction` can still deadlock
   with them; PostgreSQL detects that within a second and the retried write succeeds.
@@ -298,6 +343,9 @@ and 23503); an invalid setting is accepted but disables signing (P1211) and is r
 | P1305 | CREATE or DROP INDEX CONCURRENTLY refused |
 | P1306 | Registration must run in READ COMMITTED |
 | P1307 | Schema change would alter recorded values (a type change or USING rewrite) |
+| P1308 | The verification role part11_verify does not exist |
+| P1309 | Built-ins differ from their audited baseline (upgrade or schema change stopped) |
+| P1310 | The database must use UTF8 encoding |
 | P1401 | Verification must run in READ COMMITTED |
 
 "Unsafe characters" are control characters (a line feed is allowed in signature comments) and
@@ -310,21 +358,27 @@ allowed, because writing systems and emoji need them.
 
 ## Upgrading
 
-Run `apply_migrations` as the schema owner with the new version installed. Upgrades are
+Migrate the database before starting application servers on the new version: the library
+refuses a database that has not been migrated, and the API answers 503 until it is. Run
+`apply_migrations` as the schema owner with the new version installed. Upgrades are
 supported from 0.7.0 onward; the runner refuses older installations and any database whose
 applied migrations differ from the shipped files. After upgrading:
 
-1. Run `python -m part11core verify`. A table registered under an earlier version with a
+1. If the migration role is not a superuser, a superuser installs any DDL event trigger the
+   upgrade added (`verify` reports it missing; the commands are under "DDL change control").
+2. Run `python -m part11core verify`. A table registered under an earlier version with a
    column type or expression that this version refuses (for example `double precision` or
    `char`) is reported. Attributed changes that add no new problem remain allowed on it.
-2. Remediate each reported column with attributed changes. Where every recorded value
+3. Remediate each reported column with attributed changes. Where every recorded value
    converts exactly through text, change the type in place, for example
    `ALTER TABLE temps ALTER COLUMN temp_c TYPE numeric USING temp_c::text::numeric`; change
    control refuses the change (P1307) if any value would read differently. Otherwise add a
    column of an allowed type, copy each value into it with audited updates (the copy is in the
    audit trail), drop the old column, and rebaseline the table. The old values remain in the
-   audit trail.
-3. If PostgreSQL itself was updated and `verify_controls` reports that built-ins differ from
+   audit trail. A soft-deleted record cannot be changed, so it keeps no value in the new
+   column; its value remains in the audit trail. Rebaseline after removing columns and again
+   after adding them: a rebaseline refuses a record that both lost and gained columns.
+4. If PostgreSQL itself was updated and `verify_controls` reports that built-ins differ from
    their baseline, confirm the update was approved, then record the new baseline with
    `SELECT part11.rebaseline_builtins()` in an audited transaction.
 

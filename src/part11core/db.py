@@ -6,6 +6,7 @@ database controls can attribute the change to a user and record the reason for i
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import re
 from collections.abc import Iterator
@@ -14,7 +15,7 @@ from dataclasses import dataclass
 from importlib import resources
 
 import psycopg
-from psycopg.pq import TransactionStatus
+from psycopg.pq import PipelineStatus, TransactionStatus
 
 from part11core.errors import AuditContextError, MigrationIntegrityError
 
@@ -50,7 +51,29 @@ def audited_transaction(
         raise AuditContextError(
             "commit or roll back the open transaction before starting an audited one"
         )
+    if conn.pgconn.pipeline_status != PipelineStatus.OFF:
+        # In pipeline mode results arrive later, so the end of the block could not confirm
+        # what was saved
+        raise AuditContextError("audited transactions cannot run in pipeline mode")
+    if _audited_open.get():
+        # A second audited transaction opened while one is still open (on another connection,
+        # in the same request) would wait for the audit-trail lock its own caller holds
+        raise AuditContextError(
+            "another audited transaction is already open in this context; finish it first"
+        )
 
+    token = _audited_open.set(True)
+    try:
+        yield from _audited_block(conn, actor, reason)
+    finally:
+        _audited_open.reset(token)
+
+
+# Whether an audited transaction is open in the current thread or task
+_audited_open: contextvars.ContextVar[bool] = contextvars.ContextVar("part11_audited_open", default=False)
+
+
+def _audited_block(conn: psycopg.Connection, actor: str, reason: str | None) -> Iterator[psycopg.Connection]:
     with conn.transaction():
         # The transaction ID stamp lets the database refuse an attribution left over from an
         # earlier transaction or set for the whole session (CORE-AUD-002).
@@ -62,10 +85,25 @@ def audited_transaction(
             " set_config('idle_in_transaction_session_timeout', '30000', true)",
             (actor.strip(), (reason or "").strip()),
         )
+        # An audited transaction holds the audit-trail lock, so it waits at most 30 seconds for
+        # any lock unless the caller set a limit; a lock it cannot get ends it with an error
+        # (503 in the API) instead of stalling every writer
+        conn.execute("SELECT set_config('lock_timeout', '30s', true)"
+                     " WHERE current_setting('lock_timeout') IN ('0', '0ms')")
         # Take the audit-trail lock before anything else, so concurrent audited transactions
-        # queue for it instead of deadlocking over records and tables (CORE-SYS-009)
-        conn.execute(_LOCK_CHAIN_SQL)
-        yield conn
+        # queue for it instead of deadlocking over records and tables (CORE-AUD-006)
+        try:
+            conn.execute(_LOCK_CHAIN_SQL)
+        except psycopg.errors.UndefinedFunction as exc:
+            raise MigrationIntegrityError(
+                "the database has not been migrated to this version; apply the migrations"
+                " before starting the application"
+            ) from exc
+        try:
+            yield conn
+        except psycopg.Rollback:
+            # psycopg would roll back and report nothing: the caller must know nothing was saved
+            raise AuditContextError("the audited transaction was rolled back; nothing was saved") from None
         status = conn.info.transaction_status
         if status == TransactionStatus.INERROR:
             # A database error was caught inside the block; PostgreSQL would turn the commit
@@ -196,6 +234,13 @@ def apply_migrations(conn: psycopg.Connection) -> list[str]:
         raise MigrationIntegrityError(
             f"PostgreSQL {SUPPORTED_POSTGRES_MAJOR} is required (the server is version {major})"
         )
+    encoding = conn.execute(
+        "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database()"
+    ).fetchone()[0]
+    if encoding != "UTF8":
+        # In another encoding the database refuses or reinterprets text the library accepts,
+        # so the two would no longer apply the same character rules (CORE-AUD-003)
+        raise MigrationIntegrityError(f"the database must use UTF8 encoding (it uses {encoding})")
 
     newly_applied: list[str] = []
     for name, sql in shipped:

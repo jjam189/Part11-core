@@ -19,7 +19,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import signal
 import sys
+import threading
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timezone
@@ -62,6 +65,23 @@ def _jsonable(item):
 
 DEFAULT_LOCK_TIMEOUT = "30s"
 DEFAULT_STATEMENT_TIMEOUT = "15min"
+DEFAULT_DEADLINE = "60min"
+# Client-side bounds, so a stalled network or proxy cannot leave a run waiting forever
+CONNECTION_OPTIONS = {"connect_timeout": 10, "keepalives": 1, "keepalives_idle": 30,
+                      "keepalives_interval": 10, "keepalives_count": 3, "tcp_user_timeout": 60000}
+_DURATION = re.compile(r"^(\d+)\s*(ms|s|min|h)?$")
+
+
+def duration_seconds(text: str) -> float:
+    """Seconds in a duration written as PostgreSQL accepts it: 500ms, 30s, 15min, 1h, or 30."""
+    match = _DURATION.match(text.strip())
+    if not match or int(match.group(1)) <= 0:
+        raise ValueError(f"invalid duration {text!r}: use a positive number with ms, s, min or h")
+    return int(match.group(1)) * {"ms": 0.001, "s": 1, None: 1, "min": 60, "h": 3600}[match.group(2)]
+
+
+class DeadlineExceeded(BaseException):
+    """The whole run took longer than its deadline (a BaseException, so no check absorbs it)."""
 
 
 def run_verify(dsn: str, anchor_path: str | None, lock_timeout: str = DEFAULT_LOCK_TIMEOUT,
@@ -71,18 +91,23 @@ def run_verify(dsn: str, anchor_path: str | None, lock_timeout: str = DEFAULT_LO
     if not anchor_path:
         report["warnings"] = ["no anchor store given: rewrites of history by a database superuser cannot be detected"]
     try:
-        conn = connect(dsn, autocommit=True)
+        conn = connect(dsn, autocommit=True, **CONNECTION_OPTIONS)
     except (psycopg.Error, ValueError) as exc:
         report["ok"] = False
         report["error"] = f"cannot connect: {type(exc).__name__}: {exc}"
         return 2, report
-    with conn:
-        conn.execute("SET default_transaction_read_only = on")
-        # Verification needs READ COMMITTED, whatever the database default; and a lock held by
-        # someone else, or a stuck query, ends the run with exit 2 instead of hanging it
-        conn.execute("SET default_transaction_isolation = 'read committed'")
-        conn.execute("SELECT set_config('lock_timeout', %s, false), set_config('statement_timeout', %s, false)",
-                     (lock_timeout, statement_timeout))
+    try:
+        try:
+            conn.execute("SET default_transaction_read_only = on")
+            # Verification needs READ COMMITTED, whatever the database default; and a lock held
+            # by someone else, or a stuck query, ends the run with exit 2 instead of hanging it
+            conn.execute("SET default_transaction_isolation = 'read committed'")
+            conn.execute("SELECT set_config('lock_timeout', %s, false), set_config('statement_timeout', %s, false)",
+                         (lock_timeout, statement_timeout))
+        except psycopg.Error as exc:     # for example an invalid timeout: the checks cannot run
+            report["ok"] = False
+            report["error"] = f"cannot prepare the session: {type(exc).__name__}: {exc}"
+            return 2, report
         # Deployment hardening is advisory: reported, but it does not change the exit status
         try:
             report["deployment"] = [_jsonable(w) for w in verify_deployment(conn)]
@@ -97,6 +122,12 @@ def run_verify(dsn: str, anchor_path: str | None, lock_timeout: str = DEFAULT_LO
             except Exception as exc:  # a check that cannot run is itself a finding
                 report["checks"][name] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
                 status = 2
+    except DeadlineExceeded:
+        # The connection may be stalled, so it is left for the process to close
+        report["ok"] = False
+        report["error"] = "the run did not finish within its deadline"
+        return 2, report
+    conn.close()
     report["ok"] = status == 0
     return status, report
 
@@ -110,6 +141,26 @@ def run_anchor(dsn: str, anchor_path: str) -> tuple[int, dict]:
     return 0, {"ok": True, "anchored": _jsonable(anchor) if anchor else None}
 
 
+def _with_deadline(seconds: float, run: Callable[[], tuple[int, dict]]) -> tuple[int, dict]:
+    """Run with a wall-clock deadline. The alarm needs the main thread; elsewhere (for example
+    when called from a test thread) only the server-side and connection timeouts apply."""
+    if threading.current_thread() is not threading.main_thread():
+        return run()
+
+    def expire(signum, frame):
+        raise DeadlineExceeded()
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        return run()
+    except DeadlineExceeded:         # for example while still connecting
+        return 2, {"ok": False, "error": "the run did not finish within its deadline"}
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m part11core", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
@@ -120,9 +171,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         if name == "verify":
             p.add_argument("--lock-timeout", default=DEFAULT_LOCK_TIMEOUT)
             p.add_argument("--statement-timeout", default=DEFAULT_STATEMENT_TIMEOUT)
+            p.add_argument("--deadline", default=DEFAULT_DEADLINE,
+                           help="end the whole run with exit 2 after this long (default 60min)")
     args = parser.parse_args(argv)
     if not args.dsn:
         parser.error("a DSN is required (--dsn or PART11_DSN)")
+    if args.command == "verify":
+        try:
+            for value in (args.lock_timeout, args.statement_timeout):
+                duration_seconds(value)
+            deadline = duration_seconds(args.deadline)
+        except ValueError as exc:      # an option that cannot be used: the checks cannot run
+            print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            return 2
     try:
         check_dsn_security(args.dsn)
     except (ValueError, psycopg.Error) as exc:  # a refused connection is a check that could not run: exit 2
@@ -130,7 +191,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if args.command == "verify":
-        status, report = run_verify(args.dsn, args.anchors, args.lock_timeout, args.statement_timeout)
+        status, report = _with_deadline(deadline, lambda: run_verify(
+            args.dsn, args.anchors, args.lock_timeout, args.statement_timeout))
     else:
         status, report = run_anchor(args.dsn, args.anchors)
     print(json.dumps(report, indent=2, default=str))

@@ -70,6 +70,18 @@ def verify_chain_independently(conn: psycopg.Connection) -> list[ChainProblem]:
 
     if (last, prev) != tuple(state):
         problems.append(ChainProblem(last, "chain state does not match the newest entry"))
+    # Entries committed after the chain state was read are checked by the next run, but the
+    # chain state must always match the newest entry. One statement reads both from a single
+    # snapshot, so a concurrent write cannot raise a false alarm, while a chain state rewound
+    # or advanced behind the controls is reported by this verifier too.
+    newest = conn.execute(
+        "SELECT cs.last_id, cs.last_hash, (SELECT max(a.id) FROM part11.audit_log a),"
+        " (SELECT a.row_hash FROM part11.audit_log a WHERE a.id = cs.last_id)"
+        " FROM part11.chain_state cs"
+    ).fetchone()
+    if newest is None or newest[0] != (newest[2] or 0) or (newest[2] and newest[1] != newest[3]):
+        problems.append(ChainProblem(newest[2] if newest else 0,
+                                     "chain state does not match the newest entry (entries hidden or missing)"))
     return problems
 
 

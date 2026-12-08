@@ -277,7 +277,7 @@ def test_writes_survive_an_approved_change_of_the_id_type_in_open_sessions(app_c
 # ---------------------------------------------------------------------------
 # Names, configuration and change control (CORE-REC-006, CORE-AUD-008, CORE-SYS-008)
 # ---------------------------------------------------------------------------
-@pytest.mark.req("CORE-REC-006", "CORE-SYS-009")
+@pytest.mark.req("CORE-REC-006", "CORE-SYS-003")
 @pytest.mark.parametrize("schema, table", [
     ('"QC Lab"', '"Batch"'), ("public", '"order"'), ("public", '"EmResult"'), ('"lab.qc"', "batch"),
 ])
@@ -713,7 +713,8 @@ def test_upgrade_from_0_7_0_keeps_every_check_clean(app_login_role):
                 app.execute('INSERT INTO "QC Lab"."Batch" (id, cfu) VALUES (1, 2)')
             sign_record(app, reviewer(), '"QC Lab"."Batch"', "1", 1, "REVIEWED")
         with psycopg.connect(_dsn_with(dbname=name)) as owner:
-            assert apply_migrations(owner) == ["008_scope_and_detection.sql", "009_allowlists_and_verification.sql"]
+            assert apply_migrations(owner) == ["008_scope_and_detection.sql", "009_allowlists_and_verification.sql",
+                                               "010_chain_guard_and_encoding.sql"]
         with psycopg.connect(app_dsn(name), autocommit=True) as app:
             assert problems(app) == [] and verify_records(app) == []
             assert verify_function_integrity(app) == []
@@ -781,7 +782,7 @@ def test_readme_usage_example_runs_as_written(app_login_role):
         admin.execute(f'CREATE DATABASE "{name}"')
     try:
         exec(compile(block, "README.md (Usage)", "exec"), {
-            "OWNER_DSN": _dsn_with(dbname=name), "APP_DSN": app_dsn(name),
+            "ADMIN_DSN": _dsn_with(dbname=name), "OWNER_ROLE": "postgres", "APP_DSN": app_dsn(name),
             "user_id": TECH, "record_id": str(uuid.uuid4())})
         with psycopg.connect(app_dsn(name), autocommit=True) as app:
             assert problems(app) == [] and verify_records(app) == []

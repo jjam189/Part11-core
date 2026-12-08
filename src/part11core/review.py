@@ -147,9 +147,9 @@ def verify_deployment(conn: psycopg.Connection) -> list[DeploymentWarning]:
     """Advisory checks on how the database is deployed (CORE-SYS-011).
 
     These do not prove tampering; they flag set-ups that weaken the controls' guarantees: a
-    core schema owner that is a superuser or can log in directly, and a missing read-only
-    verification role. The other deployment requirements (README) cannot be checked from
-    inside the database.
+    core schema owner that is a superuser or can log in directly, a missing read-only
+    verification role, and prepared transactions enabled or open. The other deployment
+    requirements (README) cannot be checked from inside the database.
     """
     warnings: list[DeploymentWarning] = []
     owner = conn.execute(
@@ -169,4 +169,18 @@ def verify_deployment(conn: psycopg.Connection) -> list[DeploymentWarning]:
             "part11_verify",
             "the read-only verification role does not exist; create it and apply its grants"
             " (README, deployment requirements)"))
+    # A prepared transaction outlives its session, and one prepared inside an audited block
+    # would hold the audit-trail lock with no idle limit
+    prepared_allowed, prepared_open = conn.execute(
+        "SELECT current_setting('max_prepared_transactions')::int,"
+        " (SELECT count(*) FROM pg_prepared_xacts WHERE database = current_database())"
+    ).fetchone()
+    if prepared_allowed > 0:
+        warnings.append(DeploymentWarning(
+            "max_prepared_transactions",
+            "prepared transactions are enabled; set max_prepared_transactions = 0 so no transaction"
+            " can hold the audit-trail lock after its session ends"))
+    if prepared_open:
+        warnings.append(DeploymentWarning(
+            "pg_prepared_xacts", f"{prepared_open} prepared transaction(s) are open in this database"))
     return warnings

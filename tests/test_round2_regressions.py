@@ -308,8 +308,8 @@ def test_okta_client_allowlist_uses_cid():
     assert CONFIG  # Entra preset untouched
 
 
-@pytest.mark.req("CORE-SYS-006")
 def test_committed_schema_snapshot_matches_a_clean_install(owner_conn):
+    """Documentation control (11.10(k)): the committed schema snapshot is current."""
     from pathlib import Path
 
     from part11core.integrity import schema_snapshot

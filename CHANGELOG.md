@@ -1,12 +1,75 @@
 # Changelog
 
+## 0.10.0 (red-team round 6)
+
+Round 6 attacked 0.9.0 from four angles: the application role, API and concurrency;
+superuser catalog edits, the regulated-table rules and change control; regressions and
+realistic environmental monitoring use, including upgrades; and an internal FDA-style review
+of the documentation and evidence. Every confirmed finding was reproduced before it was fixed
+and has a regression test (tests/test_round6_regressions.py). Database fixes ship as migration
+010.
+
+All four round-6 suites were rerun against 0.10.0. Ten of the 56 attack tests still pass:
+two whose behaviour is now bounded (`verify` over a stalled connection and a schema change
+waiting behind a reader end at their deadline and lock timeout; the attacks watched for less
+time than either), seven whose behaviour is documented rather than changed (prepared
+transactions, `REASSIGN OWNED`, the CONCURRENTLY scanner with standard_conforming_strings off,
+the extra expression types, the per-statement timeout, the non-superuser upgrade step and
+remediating soft-deleted records), and one that only confirmed correct behaviour. Six tests the agents marked as
+behaviour to keep now fail by design: a token with an invisible character is refused at
+authentication, signing inside an open audited block is refused at once, column renames are
+refused, a disabled foreign key trigger is refused by the rules rather than by attribution,
+and two tests expected the 0.9.0 migration list or opened two audited blocks in one thread.
+
+| Severity | Source | Finding | Fix |
+| --- | --- | --- | --- |
+| High | Catalog and rules | A value changed behind the controls could be absorbed by an attributed column rename and rebaseline, done twice; a tampered version number could be rebaselined too. | Column renames refused (P1303); value-change detection and rebaseline compare the version; a rebaseline refuses a record that both lost and gained columns. |
+| High | Catalog and rules | In replication mode foreign keys are not enforced: a removed signature meaning hid signatures from review, and dangling references were accepted, with every check clean. | Foreign key triggers must be enabled; dangling references, replication-mode defaults and signatures with unconfigured meanings are reported; such signatures stay listed. |
+| High | Catalog and rules | One catalog edit could repoint PostgreSQL's internal foreign key trigger at user code, hide a user trigger as internal, rename a rule to `_RETURN`, or switch off immediate uniqueness of the primary key, with every check clean. | Internal triggers must be enabled built-in foreign key triggers firing after each row; no rule of any name; unique indexes must enforce immediately unless deferrable. |
+| Medium | Catalog and rules | The built-in fingerprint missed operator negators and default operator classes, and a user-defined default operator class for an allowed type could run user code in a CHECK. | Fingerprint uses SHA-256 and covers negators, commutators, default flags and collations; non-built-in default operator classes for built-in types are refused and reported. |
+| Medium | Catalog and rules, regressions | Expressions could depend on the session: `age`, zone abbreviations, SQL value functions, point through its element type, and date arrays converted to text. | Defaults and other expressions are judged separately; each text conversion is judged by its own input and result types; only true arrays are admitted by element type. |
+| Medium | Catalog and rules | A schema change rewriting record IDs passed the value-change refusal. | A row whose ID has no history counts as changed (P1307). |
+| Medium | Catalog and rules | CLUSTER or REINDEX raised a permanent false structure alarm. | Indexes are recorded in a stable order. |
+| Medium | Internal FDA-style review | An attributed schema owner could rewind the chain state, and the independent verifier missed it. | The chain state can only advance by one, to the entry just written; both verifiers check it against the newest entry. |
+| Medium | Internal FDA-style review | A database that is not UTF8 installed cleanly and broke the character rules. | Refused by the migration runner (and migration 010). |
+| Medium | Internal FDA-style review | The documented expression types did not match the code, and seven requirement phrases had no test. | The list is published and checked against the code by a test; tests added. |
+| Medium | Application | Without a `part11_verify` role, EXECUTE grants on the verification functions, even to PUBLIC, went unreported. | No grant is exempted when the role is missing. |
+| Low | Application | A reader holding a table blocked a schema change that held the audit-trail lock, stalling every writer indefinitely. | Audited transactions wait at most 30 seconds for any lock unless the caller sets a limit; idle timeouts required for every reading role. |
+| Low | Application | Signing inside an open audited block hung for 30 seconds, then failed with a server error after the signature committed. | A second audited transaction in the same thread or task is refused at once (422); an idle timeout is 422. |
+| Low | Application | `verify` could hang indefinitely on a stalled connection, and an invalid timeout option crashed it with exit 1. | Overall deadline (60 minutes), connect timeout and keepalives; unusable options exit 2. |
+| Low | Application | A token whose user ID held an invisible character was accepted, and signing then failed with a server error. | Such tokens are refused at authentication; signing maps the error to 422. |
+| Low | Application | Pipeline mode falsely reported COMMIT or ROLLBACK sent as SQL. | Refused at entry with an accurate message. |
+| Low | Application, regressions, catalog | `DROP STATISTICS`, `ALTER SEQUENCE ... OWNED BY NONE` and `RESTART`, the core schema's owner and comment, and statistics created in pg_catalog escaped change control or the rules. | All attributed and audited, and held to the rules. |
+| Low | Application | A prepared transaction could hold the audit-trail lock after its session ended. | `max_prepared_transactions = 0` is a deployment requirement; `verify_deployment` warns. |
+| Low | Regressions | An accepted upgrade problem could be reintroduced after its object was dropped, or covered a new object with the same problem. | Problems name their object; drops record the accepted problems that remain. |
+| Low | Regressions | A numeric conversion beside a timestamp was falsely refused. | Each conversion judged by its own types. |
+| Low | Regressions | The 0.9.0 library against an unmigrated database failed with a server error. | A clear error, 503 in the API, and the upgrade order documented. |
+| Low | Regressions, review | `grant_verification_role` refused with P0001. | P1308. |
+| Low | Regressions | The non-superuser upgrade step and remediation of soft-deleted records were undocumented. | Documented (README, "Upgrading"). |
+| Low | Catalog and rules | A role rename raised a false structure alarm; a dollar-quote tag with a non-ASCII letter caused a false refusal. | Owner recorded by object ID; tags read as PostgreSQL reads them. |
+| Low | Internal FDA-style review | Wording: the statement timeout described as per check, `verify_deployment` items, 11.50 and 11.70 under Subpart C, 11.100(c)(2) missing, known limits missing from 11.10(a) and (e), clock synchronization, three mis-tagged tests, a mis-cited requirement, and the location of the 0.9.0 JWKS test. | Corrected. |
+| Low | Internal FDA-style review | Observations: MD5 in the fingerprint, untagged tests missing from the trace, a usage example logging in as the owner, performance figures without evidence. | SHA-256; untagged tests listed under "(no requirement)"; example uses SET ROLE; figures labelled as development measurements. |
+| Low | Found while fixing | A superuser who redefined integer addition made the rules check loop forever. | While built-ins differ from their baseline the rules are not checked (reported) and schema changes are refused (P1309). |
+| Low | Found while fixing | The audit-trail lock could be taken without attribution, and `psycopg.Rollback` inside a block was reported as success. | Attribution required; reported as not saved. |
+
+Documented rather than changed: the schema owner can still write a consistent signature with
+ordinary writes; PostgreSQL 16 fires no event trigger for `REINDEX` or `REASSIGN OWNED`; a
+rebaseline accepts the values of newly added columns as found; the CONCURRENTLY scanner assumes
+standard_conforming_strings is on.
+
+Behaviour changes: column renames on regulated tables are refused; defaults are judged apart
+from other expressions; audited transactions wait at most 30 seconds for a lock; a second
+audited transaction in the same thread is refused; pipeline mode is refused; the database must
+use UTF8; dropping a statistics object needs attribution where regulated tables exist; tokens
+whose user ID the audit trail would refuse are refused; `verify` has a 60-minute deadline.
+
 ## 0.9.0 (red-team round 5)
 
 Round 5 attacked 0.8.0 from six angles: the application role and API, superuser catalog
 edits, the regulated-table rules, regressions in the 0.8.0 code, concurrency and failure
 modes, and an internal FDA-style review of the documentation and evidence. Every confirmed
 finding was reproduced before it was fixed and has a regression test
-(tests/test_round5_regressions.py). All six round-5 attack suites were then rerun against
+(tests/test_round5_regressions.py; the JWKS outage test is in tests/test_round4_regressions.py). All six round-5 attack suites were then rerun against
 0.9.0. Every attack fails except one whose premise changed: `verify` still waits for a lock
 held by the application role, but for at most 30 seconds before exiting with status 2 (the
 attack watched for 8 seconds). Every test the agents marked as behaviour to keep passes,

@@ -33,6 +33,7 @@ from part11core.errors import (
     AuditContextError,
     AuthenticationError,
     AuthorizationError,
+    MigrationIntegrityError,
     ReauthenticationRequired,
     RetryableError,
     SignatureRejected,
@@ -164,6 +165,15 @@ class Part11:
             # the block could not confirm: the change was not saved
             security_log.warning("audited change refused: actor=%r %r", user.actor, str(exc))
             raise HTTPException(422, str(exc)) from None
+        except psycopg.errors.IdleInTransactionSessionTimeout:
+            # The server ended the session while the transaction was open: it was rolled back
+            security_log.warning("audited change abandoned after the idle timeout: actor=%r", user.actor)
+            raise HTTPException(422, "the audited transaction was idle too long and was rolled back;"
+                                     " nothing was saved") from None
+        except MigrationIntegrityError as exc:
+            # A deployment fault (the database is older than this library), not the caller's
+            security_log.error("audited change impossible: %s", exc)
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "service unavailable") from None
         except psycopg.Error as exc:
             if not is_control_error(exc.sqlstate):
                 raise
@@ -217,3 +227,10 @@ class Part11:
                 # needs it to act (for example, reload a record that changed).
                 security_log.warning("signature refused: actor=%r %r", user.actor, str(exc))
                 raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+            except AuditContextError as exc:
+                # For example a signature requested while another audited block is open
+                security_log.warning("signature refused: actor=%r %r", user.actor, str(exc))
+                raise HTTPException(422, str(exc)) from None
+            except MigrationIntegrityError as exc:
+                security_log.error("signature impossible: %s", exc)
+                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "service unavailable") from None

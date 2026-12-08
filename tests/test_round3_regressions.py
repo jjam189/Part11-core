@@ -91,7 +91,7 @@ def test_seed_configuration_is_baselined_in_the_audit_trail(app_conn):
     assert verify_controls(app_conn) == []
 
 
-@pytest.mark.req("CORE-AUD-008", "CORE-SIG-006")
+@pytest.mark.req("CORE-AUD-008")
 @pytest.mark.parametrize("table, change", [
     ("part11.signature_exclusion", "DELETE FROM part11.signature_exclusion"),
     ("part11.setting", "UPDATE part11.setting SET value = '3600' WHERE key = 'signature_reauth_seconds'"),

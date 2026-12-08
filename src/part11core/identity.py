@@ -23,6 +23,7 @@ from typing import Any
 
 import jwt
 
+from part11core.db import is_safe_text
 from part11core.errors import AuthenticationError, AuthorizationError
 
 ALLOWED_ALGORITHMS = ("RS256",)  # CORE-IAM-002: asymmetric signatures only, never "none"
@@ -234,7 +235,9 @@ class TokenValidator:
             raise AuthenticationError(f"token has no {cfg.actor_claim!r} claim to identify the user")
         # Refuse rather than normalize: the audit trail must record exactly the identity the
         # identity provider asserted (CORE-IAM-003).
-        if actor != actor.strip() or len(actor) > 256 or not actor.isprintable():
+        # The same character rules as the audit trail, so a token the core would refuse to
+        # record is refused here, with a security log entry, rather than later as an error
+        if actor != actor.strip() or len(actor) > 256 or not actor.isprintable() or not is_safe_text(actor):
             raise AuthenticationError(f"the {cfg.actor_claim!r} claim is not a valid identifier")
 
         name = claims.get(cfg.name_claim)
