@@ -23,7 +23,7 @@ from part11core.anchors import JsonlAnchorStore, create_anchor, verify_anchors
 from part11core.identity import AuthenticationError, IdentityConfig, TokenValidator
 from part11core.review import record_history, verify_controls
 from part11core.signatures import record_signatures, sign_record
-from tests.conftest import APP_PASSWORD, APP_ROLE, _dsn_with, bypass_controls
+from tests.conftest import APP_PASSWORD, APP_ROLE, _dsn_with, audit_base, bypass_controls, owner_ddl
 from tests.test_identity import AUDIENCE, IDP_KEY, TENANT, make_token, validator
 from tests.test_signatures import TABLE, new_record, principal
 
@@ -151,13 +151,13 @@ def test_core_tables_cannot_be_registered(owner_conn):
 # ---------------------------------------------------------------------------
 # Finding 6: full rewrite of history after the edited entry
 # ---------------------------------------------------------------------------
-REWRITE_FROM_ENTRY_3 = """
+REWRITE_FROM_ENTRY = """
 DO $$
 DECLARE r record; prev text; h text;
 BEGIN
-    SELECT row_hash INTO prev FROM part11.audit_log WHERE id = 2;
-    FOR r IN SELECT * FROM part11.audit_log WHERE id >= 3 ORDER BY id LOOP
-        IF r.id = 3 THEN r.actor := 'forger@attacker.example'; END IF;
+    SELECT row_hash INTO prev FROM part11.audit_log WHERE id = {start} - 1;
+    FOR r IN SELECT * FROM part11.audit_log WHERE id >= {start} ORDER BY id LOOP
+        IF r.id = {start} THEN r.actor := 'forger@attacker.example'; END IF;
         h := part11.audit_row_hash(prev, r.id, r.occurred_at, r.actor, r.reason, r.table_name,
                                    r.record_id, r.action, r.record_version, r.old_data, r.new_data);
         UPDATE part11.audit_log SET actor = r.actor, prev_hash = prev, row_hash = h WHERE id = r.id;
@@ -171,28 +171,30 @@ END $$;
 @pytest.mark.req("CORE-AUD-009")
 def test_anchors_detect_a_full_rewrite_the_chain_alone_cannot(app_conn, owner_conn, tmp_path):
     store = JsonlAnchorStore(tmp_path / "anchors.jsonl")
+    base = audit_base(app_conn)
     for _ in range(5):
         new_record(app_conn)
     create_anchor(app_conn, store)
-    bypass_controls(owner_conn, ["part11.audit_log"], REWRITE_FROM_ENTRY_3)
+    bypass_controls(owner_conn, ["part11.audit_log"], REWRITE_FROM_ENTRY.format(start=base + 3))
 
     assert verify_audit_chain(app_conn) == []  # an internally consistent forgery
     problems = verify_anchors(app_conn, store.load())
-    assert [p.entry_id for p in problems] == [5]
+    assert [p.entry_id for p in problems] == [base + 5]
     assert "rewritten after it was anchored" in problems[0].problem
 
 
 @pytest.mark.req("CORE-AUD-009")
 def test_anchors_detect_removed_entries(app_conn, owner_conn, tmp_path):
     store = JsonlAnchorStore(tmp_path / "anchors.jsonl")
+    base = audit_base(app_conn)
     for _ in range(3):
         new_record(app_conn)
     create_anchor(app_conn, store)
     bypass_controls(
         owner_conn, ["part11.audit_log"],
-        "DELETE FROM part11.audit_log WHERE id = 3;"
-        " UPDATE part11.chain_state SET last_id = 2,"
-        " last_hash = (SELECT row_hash FROM part11.audit_log WHERE id = 2)",
+        f"DELETE FROM part11.audit_log WHERE id = {base + 3};"
+        f" UPDATE part11.chain_state SET last_id = {base + 2},"
+        f" last_hash = (SELECT row_hash FROM part11.audit_log WHERE id = {base + 2})",
     )
     assert verify_audit_chain(app_conn) == []
     problems = verify_anchors(app_conn, store.load())
@@ -203,12 +205,11 @@ def test_anchors_detect_removed_entries(app_conn, owner_conn, tmp_path):
 @pytest.mark.req("CORE-AUD-009")
 def test_anchors_verify_clean_on_untouched_history(app_conn, tmp_path):
     store = JsonlAnchorStore(tmp_path / "anchors.jsonl")
-    assert create_anchor(app_conn, store) is None  # empty trail
     for _ in range(2):
         new_record(app_conn)
         create_anchor(app_conn, store)
     new_record(app_conn)
-    assert len(store.load()) == 2
+    assert len(store.load()) == 2 and store.load()[0].entry_id < store.load()[1].entry_id
     assert verify_anchors(app_conn, store.load()) == []
 
 
@@ -250,7 +251,8 @@ def test_replication_mode_no_longer_bypasses_controls(app_conn, owner_conn):
     ],
 )
 def test_verify_controls_detects_sabotage(app_conn, owner_conn, sabotage, expected):
-    owner_conn.execute(sabotage)
+    """An insider weakens a control under their own name: verify_controls still reports it."""
+    owner_ddl(owner_conn, sabotage)
     problems = verify_controls(app_conn)
     assert any(expected in p.problem for p in problems), problems
 

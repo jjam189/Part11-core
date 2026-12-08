@@ -94,6 +94,7 @@ def bypass_controls(owner_conn, tables, sql, params=None):
     state afterwards looks untouched. Detection must come from the chain, signatures or
     anchors, not from the triggers."""
     with owner_conn.transaction():
+        _set_event_triggers(owner_conn, "DISABLE")
         for table in tables:
             owner_conn.execute(f"ALTER TABLE {table} DISABLE TRIGGER USER")
         owner_conn.execute(sql, params)
@@ -104,3 +105,35 @@ def bypass_controls(owner_conn, tables, sql, params=None):
             ).fetchall()
             for (name,) in names:
                 owner_conn.execute(f'ALTER TABLE {table} ENABLE ALWAYS TRIGGER "{name}"')
+        _set_event_triggers(owner_conn, "ENABLE ALWAYS")
+
+
+EVENT_TRIGGERS = ("part11_ddl_change_control", "part11_ddl_drop_control")
+DBA = "dba@client.example"
+
+
+def _set_event_triggers(owner_conn, mode):
+    for name in EVENT_TRIGGERS:
+        owner_conn.execute(f"ALTER EVENT TRIGGER {name} {mode}")
+
+
+def superuser_attack(owner_conn, sql, params=None):
+    """A superuser who switches off DDL change control, makes a schema change and switches
+    it back on, in one transaction. Detection must come from the other checks."""
+    with owner_conn.transaction():
+        _set_event_triggers(owner_conn, "DISABLE")
+        owner_conn.execute(sql, params)
+        _set_event_triggers(owner_conn, "ENABLE ALWAYS")
+
+
+def owner_ddl(owner_conn, sql, reason="CC-TEST-001: approved test schema change"):
+    """A schema change made properly, under attributed change control."""
+    from part11core import audited_transaction
+
+    with audited_transaction(owner_conn, DBA, reason=reason):
+        owner_conn.execute(sql)
+
+
+def audit_base(conn) -> int:
+    """Newest audit entry ID before a test adds its own (migrations write DDL entries)."""
+    return conn.execute("SELECT coalesce(max(id), 0) FROM part11.audit_log").fetchone()[0]

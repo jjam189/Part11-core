@@ -1,7 +1,7 @@
-# Part 11 Core Requirements (v0.4.0, draft)
+# Part 11 Core Requirements (v0.5.0, draft)
 
 Status: draft covering increments 1 to 3 (audit trail, versioned records, identity, electronic
-signatures) and the 0.4.0 audit hardening. Workflow, exports and deployment are later
+signatures), the 0.4.0 audit hardening and the 0.5.0 change control. Workflow, exports and deployment are later
 increments. Not validated. See docs/PART11_MATRIX.md for the clause-by-clause status.
 
 Every requirement is tested by at least one automated test tagged with its ID. Run
@@ -73,6 +73,8 @@ Every requirement is tested by at least one automated test tagged with its ID. R
 | CORE-SYS-005 | Privileged database functions run dynamic SQL only against relations resolved through the regulated-table registry, never against a relation named by the caller, and the application role cannot create temporary objects. | High |
 | CORE-SYS-006 | Every core database function is compared with a fingerprint manifest shipped in the package, so a replaced, altered, missing or added function is reported, independently of the database's own code. | High |
 | CORE-SYS-007 | The API refuses to connect to a database over a network unless TLS is required (sslmode require, verify-ca or verify-full). | High |
+| CORE-SYS-008 | Every schema change to a regulated table or the core schema (including disabling a trigger, renaming, adding, dropping or altering columns, creating or dropping triggers, rules or indexes, dropping the table, and creating or altering core functions) must run in a transaction attributed to a user with a reason, and is written to the audit trail as a DDL entry; otherwise it is rolled back. Migrations are attributed to the migration runner. The change control fires in every session mode, and the control check reports it if missing or disabled. Privilege grants are not covered by change control; excess privileges are reported by the control check (CORE-SYS-003). | High |
+| CORE-SYS-009 | A single command runs every integrity check and returns a machine-readable report with a non-zero exit status when any check finds a problem or cannot run, and a second command appends the chain head to the anchor store, so both can be scheduled and alerted on. | High |
 
 ## Known limits
 
@@ -94,6 +96,10 @@ Every requirement is tested by at least one automated test tagged with its ID. R
 - The audit trail stores the identity provider's stable user ID. Resolving it to a person
   over the retention period depends on the client keeping directory records; a captured
   user directory snapshot is planned with exports.
+- DDL change control needs a superuser to install. Where the migration role is not one, the
+  control check reports it missing until a superuser installs it. A superuser can still
+  switch it off, make a change and switch it back on; the change is then detectable only
+  through the other checks (records, chain, anchors, controls, function manifest).
 - `verify_controls` reports the current state of the controls. A superuser who weakens a
   control and restores it between checks leaves no trace in the control state; any data
   changed in that window is detectable as above.

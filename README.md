@@ -6,7 +6,7 @@ administrator can; against that threat the design aims for detection rather than
 prevention, as described under "Verification" and in REQUIREMENTS.md, "Known limits".
 
 **Status:** increments 1 to 3 of 8 (audit trail, versioned records, identity, electronic
-signatures), plus the 0.4.0 audit and red-team hardening. **Not validated; not for GMP use.**
+signatures), plus the 0.4.0 audit and red-team hardening and 0.5.0 change control. **Not validated; not for GMP use.**
 See [docs/PART11_MATRIX.md](docs/PART11_MATRIX.md) for the clause-by-clause status.
 
 ## What it provides
@@ -40,6 +40,26 @@ empty list when everything is intact.
 | `review.verify_records(conn)` | Live data that differs from its audited state, unaudited rows, hard-deleted records, missing or forged signatures. |
 | `review.verify_controls(conn)` | Missing or weakened triggers, foreign triggers, rules, excess privileges, unpinned functions, temporary-object rights, invalid settings. |
 | `integrity.verify_function_integrity(conn)` | Any core database function replaced, altered, added or removed, against the manifest shipped in the package. |
+
+Run all of them at once, for scheduling and alerting:
+
+```bash
+python -m part11core verify --dsn "$PART11_DSN" --anchors anchors.jsonl   # exit 0 clean, 1 problem, 2 check failed
+python -m part11core anchor --dsn "$PART11_DSN" --anchors anchors.jsonl   # append the chain head
+```
+
+## DDL change control
+
+Every schema change to a regulated table or the core schema must be made under a named user
+and a reason, and is recorded in the audit trail; anything else is rolled back:
+
+```python
+with audited_transaction(conn, actor="dba@client.example", reason="CC-2026-031: add note column"):
+    conn.execute("ALTER TABLE em_result ADD COLUMN note text")
+```
+
+The event triggers behind this need a superuser to install. If migrations run as a
+non-superuser, `verify_controls` reports them missing until a superuser installs them.
 
 After an approved schema change to a regulated table, record it in the audit trail with
 `review.rebaseline_table(conn, table)` inside an audited transaction, with the change control

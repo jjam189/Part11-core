@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.5.0 (change control and scheduled verification)
+
+| Severity | Finding | Fix |
+| --- | --- | --- |
+| High | Schema changes on regulated tables and the core (disabling a trigger, renaming, altering or dropping columns, dropping controls, replacing core functions) left no record of who made them or why. | Migration 005 adds event triggers: such DDL must be attributed with a reason, is audited as a DDL entry, and is rolled back otherwise. Migrations attribute themselves (CORE-SYS-008). |
+| Medium | Detection depended on someone remembering to run six separate checks. | `python -m part11core verify` runs all checks with a JSON report and alertable exit status; `python -m part11core anchor` appends anchors (CORE-SYS-009). |
+
+Tests that simulate a superuser now switch off DDL change control first, as a real attacker
+would; legitimate test schema changes run under attributed change control.
+
 ## 0.4.0 (FDA-style audit and red-team hardening)
 
 Two reviews of 0.3.1: a clause-by-clause audit against 21 CFR Part 11, then five independent

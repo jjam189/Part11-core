@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from part11core import audit_chain_head, audited_transaction, verify_audit_chain
-from tests.conftest import bypass_controls
+from tests.conftest import audit_base, bypass_controls
 
 USER = "jane.doe@client.example"
 
@@ -43,29 +43,32 @@ def test_intact_chain_verifies_clean(app_conn):
 
 @pytest.mark.req("CORE-AUD-006")
 def test_altered_entry_is_detected(app_conn, owner_conn):
+    base = audit_base(app_conn)
     build_history(app_conn)
-    tamper(owner_conn, "UPDATE part11.audit_log SET actor = 'someone.else' WHERE id = 3")
+    tamper(owner_conn, f"UPDATE part11.audit_log SET actor = 'someone.else' WHERE id = {base + 3}")
     problems = verify_audit_chain(app_conn)
-    assert [p.entry_id for p in problems] == [3]
+    assert [p.entry_id for p in problems] == [base + 3]
     assert "altered" in problems[0].problem
 
 
 @pytest.mark.req("CORE-AUD-006")
 def test_altered_values_are_detected(app_conn, owner_conn):
+    base = audit_base(app_conn)
     build_history(app_conn)
     tamper(
         owner_conn,
-        "UPDATE part11.audit_log SET new_data = jsonb_set(new_data, '{cfu}', '0') WHERE id = 6",
+        f"UPDATE part11.audit_log SET new_data = jsonb_set(new_data, '{{cfu}}', '0') WHERE id = {base + 6}",
     )
-    assert [p.entry_id for p in verify_audit_chain(app_conn)] == [6]
+    assert [p.entry_id for p in verify_audit_chain(app_conn)] == [base + 6]
 
 
 @pytest.mark.req("CORE-AUD-006")
 def test_removed_entry_is_detected(app_conn, owner_conn):
+    base = audit_base(app_conn)
     build_history(app_conn)
-    tamper(owner_conn, "DELETE FROM part11.audit_log WHERE id = 2")
+    tamper(owner_conn, f"DELETE FROM part11.audit_log WHERE id = {base + 2}")
     problems = verify_audit_chain(app_conn)
-    assert {p.entry_id for p in problems} == {3}
+    assert {p.entry_id for p in problems} == {base + 3}
     assert any("not consecutive" in p.problem for p in problems)
     assert any("missing" in p.problem for p in problems)
 
@@ -73,15 +76,16 @@ def test_removed_entry_is_detected(app_conn, owner_conn):
 @pytest.mark.req("CORE-AUD-006")
 def test_rehashed_forgery_breaks_the_following_link(app_conn, owner_conn):
     """An attacker who alters an entry and recomputes its own hash still breaks the chain."""
+    base = audit_base(app_conn)
     build_history(app_conn)
     tamper(
         owner_conn,
         "UPDATE part11.audit_log SET actor = 'someone.else',"
         " row_hash = part11.audit_row_hash(prev_hash, id, occurred_at, 'someone.else', reason,"
-        " table_name, record_id, action, record_version, old_data, new_data) WHERE id = 3",
+        f" table_name, record_id, action, record_version, old_data, new_data) WHERE id = {base + 3}",
     )
     problems = verify_audit_chain(app_conn)
-    assert [p.entry_id for p in problems] == [4]
+    assert [p.entry_id for p in problems] == [base + 4]
 
 
 @pytest.mark.req("CORE-AUD-006")
@@ -126,7 +130,9 @@ def test_concurrent_writers_keep_the_chain_intact(database, app_conn):
         t.join()
 
     assert errors == []
-    assert app_conn.execute("SELECT count(*) FROM part11.audit_log").fetchone()[0] == 80
+    assert app_conn.execute(
+        "SELECT count(*) FROM part11.audit_log WHERE actor LIKE 'user%%@client.example'"
+    ).fetchone()[0] == 80
     assert verify_audit_chain(app_conn) == []
 
 

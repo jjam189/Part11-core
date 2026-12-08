@@ -96,7 +96,9 @@ def test_no_core_function_is_executable_by_public(owner_conn, app_conn):
         " WHERE n.nspname = 'part11' AND has_function_privilege('public', p.oid, 'EXECUTE')"
     ).fetchall()
     assert public_fns == []
-    owner_conn.execute("GRANT EXECUTE ON FUNCTION part11.content_hash(jsonb) TO PUBLIC")
+    from tests.conftest import owner_ddl
+
+    owner_ddl(owner_conn, "GRANT EXECUTE ON FUNCTION part11.content_hash(jsonb) TO PUBLIC")
     assert any("content_hash" in p.object_name for p in verify_controls(app_conn))
 
 

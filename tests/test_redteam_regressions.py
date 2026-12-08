@@ -24,7 +24,7 @@ from part11core.integrity import (
 )
 from part11core.review import rebaseline_table, record_history, verify_controls, verify_records
 from part11core.signatures import record_signatures, sign_record
-from tests.conftest import APP_PASSWORD, APP_ROLE, _dsn_with, bypass_controls
+from tests.conftest import APP_PASSWORD, APP_ROLE, _dsn_with, audit_base, bypass_controls, owner_ddl, superuser_attack
 from tests.test_identity import CONFIG, IDP_KEY, make_token, validator
 from tests.test_signatures import TABLE, new_record, principal
 
@@ -103,7 +103,7 @@ def test_inheritance_is_refused_at_registration(owner_conn):
 def test_renamed_table_keeps_history_and_signatures(app_conn, owner_conn):
     rid = new_record(app_conn)
     sign_record(app_conn, principal(REVIEWER_OID, ["EM.Reviewer"]), TABLE, rid, 1, "REVIEWED")
-    owner_conn.execute("ALTER TABLE public.em_result RENAME TO em_result_v2")
+    owner_ddl(owner_conn, "ALTER TABLE public.em_result RENAME TO em_result_v2")
     with audited_transaction(app_conn, TECH, reason="Plate re-read after rename"):
         app_conn.execute("UPDATE em_result_v2 SET cfu = 8 WHERE id = %s", (rid,))
     history = record_history(app_conn, "public.em_result_v2", rid)
@@ -169,7 +169,7 @@ def test_signatures_cannot_be_inserted_outside_sign_record_even_by_owner(app_con
 
 @pytest.mark.req("CORE-SIG-011")
 def test_verification_does_not_depend_on_reader_session_settings(database, app_conn, owner_conn):
-    owner_conn.execute("ALTER TABLE public.em_result ADD COLUMN read_at timestamptz, ADD COLUMN ratio float8")
+    owner_ddl(owner_conn, "ALTER TABLE public.em_result ADD COLUMN read_at timestamptz, ADD COLUMN ratio float8")
     with audited_transaction(owner_conn, ADMIN, reason="CC-7: add read time and ratio"):
         rebaseline_table(owner_conn, TABLE)
     with psycopg.connect(app_dsn(database), autocommit=True) as writer:
@@ -192,7 +192,7 @@ def test_verification_does_not_depend_on_reader_session_settings(database, app_c
 
 @pytest.mark.req("CORE-SIG-011")
 def test_tiny_float_tamper_is_detected_whatever_the_reader_settings(database, app_conn, owner_conn):
-    owner_conn.execute("ALTER TABLE public.em_result ADD COLUMN ratio float8")
+    owner_ddl(owner_conn, "ALTER TABLE public.em_result ADD COLUMN ratio float8")
     with audited_transaction(owner_conn, ADMIN, reason="CC-8: add ratio column"):
         rebaseline_table(owner_conn, TABLE)
     with audited_transaction(app_conn, TECH):
@@ -248,14 +248,14 @@ def test_data_changed_behind_the_controls_is_detected(app_conn, owner_conn, tamp
 )
 def test_schema_changes_that_alter_data_are_detected(app_conn, owner_conn, ddl):
     new_record(app_conn)
-    owner_conn.execute(ddl)
+    superuser_attack(owner_conn, ddl)
     assert any("differs" in p.problem for p in verify_records(app_conn))
 
 
 @pytest.mark.req("CORE-AUD-011")
 def test_approved_schema_change_is_rebaselined_into_the_audit_trail(app_conn, owner_conn):
     rid = new_record(app_conn)
-    owner_conn.execute("ALTER TABLE public.em_result ADD COLUMN note text DEFAULT 'n/a'")
+    owner_ddl(owner_conn, "ALTER TABLE public.em_result ADD COLUMN note text DEFAULT 'n/a'")
     with pytest.raises(psycopg.Error, match="reason for change is required"):
         with audited_transaction(owner_conn, ADMIN):
             rebaseline_table(owner_conn, TABLE)
@@ -270,7 +270,7 @@ def test_approved_schema_change_is_rebaselined_into_the_audit_trail(app_conn, ow
 @pytest.mark.req("CORE-AUD-011")
 def test_rows_injected_through_inheritance_are_detected(app_conn, owner_conn):
     new_record(app_conn)
-    owner_conn.execute("CREATE TABLE public.em_child () INHERITS (public.em_result)")
+    superuser_attack(owner_conn, "CREATE TABLE public.em_child () INHERITS (public.em_result)")
     owner_conn.execute("INSERT INTO public.em_child (location, cfu) VALUES ('injected', 1)")
     assert any("no audit entry" in p.problem for p in verify_records(app_conn))
     assert any("inheritance" in p.problem for p in verify_controls(app_conn))
@@ -307,8 +307,9 @@ def test_foreign_trigger_on_regulated_table_is_reported(app_conn, owner_conn):
     owner_conn.execute(
         "CREATE FUNCTION public.freeze() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.version := 1; RETURN NEW; END $$"
     )
-    owner_conn.execute(
-        "CREATE TRIGGER zz_freeze BEFORE UPDATE ON public.em_result FOR EACH ROW EXECUTE FUNCTION public.freeze()"
+    owner_ddl(
+        owner_conn,
+        "CREATE TRIGGER zz_freeze BEFORE UPDATE ON public.em_result FOR EACH ROW EXECUTE FUNCTION public.freeze()",
     )
     assert any("unexpected trigger zz_freeze" in p.problem for p in verify_controls(app_conn))
 
@@ -325,16 +326,18 @@ def test_independent_chain_check_agrees_on_honest_history(app_conn):
 
 @pytest.mark.req("CORE-AUD-012", "CORE-SYS-006")
 def test_swapped_verifier_cannot_hide_an_edit(app_conn, owner_conn):
+    base = audit_base(app_conn)
     for _ in range(3):
         new_record(app_conn)
-    bypass_controls(owner_conn, ["part11.audit_log"], "UPDATE part11.audit_log SET actor = 'forger' WHERE id = 2")
-    owner_conn.execute(
+    bypass_controls(owner_conn, ["part11.audit_log"], f"UPDATE part11.audit_log SET actor = 'forger' WHERE id = {base + 2}")
+    superuser_attack(
+        owner_conn,
         "CREATE OR REPLACE FUNCTION part11.verify_audit_chain() RETURNS TABLE (entry_id bigint, problem text)"
         " LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, part11, pg_temp"
-        " AS $$ SELECT NULL::bigint, NULL::text WHERE false $$"
+        " AS $$ SELECT NULL::bigint, NULL::text WHERE false $$",
     )
     assert verify_audit_chain(app_conn) == []  # the stub hides it
-    assert [p.entry_id for p in verify_chain_independently(app_conn)] == [2]
+    assert [p.entry_id for p in verify_chain_independently(app_conn)] == [base + 2]
     assert any(p.function.startswith("part11.verify_audit_chain") for p in verify_function_integrity(app_conn))
 
 
@@ -345,7 +348,7 @@ def test_shipped_manifest_matches_a_clean_install(owner_conn):
 
 @pytest.mark.req("CORE-SYS-006")
 def test_added_core_function_is_reported(app_conn, owner_conn):
-    owner_conn.execute("CREATE FUNCTION part11.backdoor() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$")
+    superuser_attack(owner_conn, "CREATE FUNCTION part11.backdoor() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$")
     assert any("unexpected function" in p.problem for p in verify_function_integrity(app_conn))
 
 
@@ -354,11 +357,13 @@ def test_added_core_function_is_reported(app_conn, owner_conn):
 # ---------------------------------------------------------------------------
 @pytest.mark.req("CORE-AUD-006")
 def test_swapped_entries_are_detected(app_conn, owner_conn):
+    base = audit_base(app_conn)
     for _ in range(4):
         new_record(app_conn)
+    a, b = base + 2, base + 3
     bypass_controls(owner_conn, ["part11.audit_log"],
-                    "UPDATE part11.audit_log SET id = -id WHERE id IN (2, 3);"
-                    " UPDATE part11.audit_log SET id = CASE id WHEN -2 THEN 3 ELSE 2 END WHERE id < 0")
+                    f"UPDATE part11.audit_log SET id = -id WHERE id IN ({a}, {b});"
+                    f" UPDATE part11.audit_log SET id = CASE id WHEN -{a} THEN {b} ELSE {a} END WHERE id < 0")
     assert verify_audit_chain(app_conn) != []
     assert verify_chain_independently(app_conn) != []
 
@@ -366,7 +371,6 @@ def test_swapped_entries_are_detected(app_conn, owner_conn):
 @pytest.mark.req("CORE-AUD-006")
 def test_gap_created_through_chain_state_is_detected(app_conn, owner_conn):
     new_record(app_conn)
-    owner_conn.execute("ALTER TABLE part11.chain_state DISABLE TRIGGER ALL")
     owner_conn.execute("UPDATE part11.chain_state SET last_id = last_id + 5")
     new_record(app_conn)
     assert any("not consecutive" in p.problem for p in verify_audit_chain(app_conn))

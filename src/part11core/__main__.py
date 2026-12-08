@@ -1,0 +1,99 @@
+"""Command-line verification and anchoring (CORE-SYS-009).
+
+    python -m part11core verify --dsn "..." [--anchors anchors.jsonl]
+    python -m part11core anchor --dsn "..." --anchors anchors.jsonl
+
+``verify`` runs every integrity check and prints a JSON report. Exit status: 0 when every
+check is clean, 1 when any check reports a problem, 2 when a check could not run. Schedule it
+(for example hourly) under an identity that can only read, and alert on any non-zero status.
+
+``anchor`` appends the current chain head to the anchor store. In production, run it on a
+schedule from a job whose identity can write to the write-once anchor store but holds no
+database administration rights.
+
+The DSN may also come from the PART11_DSN environment variable.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, is_dataclass
+from datetime import datetime, timezone
+
+import psycopg
+
+from part11core.anchors import JsonlAnchorStore, create_anchor, verify_anchors
+from part11core.api import check_dsn_security
+from part11core.db import verify_audit_chain
+from part11core.integrity import verify_chain_independently, verify_function_integrity
+from part11core.review import verify_controls, verify_records
+
+
+def _checks(anchor_path: str | None) -> list[tuple[str, Callable[[psycopg.Connection], list]]]:
+    checks: list[tuple[str, Callable[[psycopg.Connection], list]]] = [
+        ("audit_chain", verify_audit_chain),
+        ("audit_chain_independent", verify_chain_independently),
+        ("records", verify_records),
+        ("controls", verify_controls),
+        ("function_integrity", verify_function_integrity),
+    ]
+    if anchor_path:
+        store = JsonlAnchorStore(anchor_path)
+        checks.append(("anchors", lambda conn: verify_anchors(conn, store.load())))
+    return checks
+
+
+def _jsonable(item):
+    return asdict(item) if is_dataclass(item) else item
+
+
+def run_verify(dsn: str, anchor_path: str | None) -> tuple[int, dict]:
+    report: dict = {"checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "checks": {}}
+    status = 0
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("SET default_transaction_read_only = on")
+        for name, check in _checks(anchor_path):
+            try:
+                problems = check(conn)
+                report["checks"][name] = {"ok": not problems, "problems": [_jsonable(p) for p in problems]}
+                if problems:
+                    status = max(status, 1)
+            except Exception as exc:  # a check that cannot run is itself a finding
+                report["checks"][name] = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                status = 2
+    report["ok"] = status == 0
+    return status, report
+
+
+def run_anchor(dsn: str, anchor_path: str) -> tuple[int, dict]:
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        anchor = create_anchor(conn, JsonlAnchorStore(anchor_path))
+    return 0, {"anchored": _jsonable(anchor) if anchor else None}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m part11core", description=__doc__.split("\n\n")[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    for name in ("verify", "anchor"):
+        p = sub.add_parser(name)
+        p.add_argument("--dsn", default=os.environ.get("PART11_DSN"))
+        p.add_argument("--anchors", required=(name == "anchor"))
+    args = parser.parse_args(argv)
+    if not args.dsn:
+        parser.error("a DSN is required (--dsn or PART11_DSN)")
+    check_dsn_security(args.dsn)
+
+    if args.command == "verify":
+        status, report = run_verify(args.dsn, args.anchors)
+    else:
+        status, report = run_anchor(args.dsn, args.anchors)
+    print(json.dumps(report, indent=2, default=str))
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

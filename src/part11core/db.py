@@ -88,6 +88,14 @@ def _sha256(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _attribute_migration(conn: psycopg.Connection, name: str, reason: str) -> None:
+    conn.execute(
+        "SELECT set_config('part11.actor', %s, true), set_config('part11.reason', %s, true),"
+        " set_config('part11.txid', txid_current()::text, true)",
+        (f"migration-runner:{name}", reason),
+    )
+
+
 def apply_migrations(conn: psycopg.Connection) -> list[str]:
     """Apply unapplied migrations in order, as the schema owner only.
 
@@ -101,6 +109,7 @@ def apply_migrations(conn: psycopg.Connection) -> list[str]:
         raise RuntimeError("apply_migrations needs a connection with no open transaction")
 
     with conn.transaction():
+        _attribute_migration(conn, "ledger", "Prepare the part11 migration ledger")
         conn.execute("CREATE SCHEMA IF NOT EXISTS part11")
         conn.execute(
             "CREATE TABLE IF NOT EXISTS part11.schema_migration ("
@@ -120,6 +129,9 @@ def apply_migrations(conn: psycopg.Connection) -> list[str]:
                 )
             continue
         with conn.transaction():
+            # Once DDL change control is installed (migration 005), every migration is DDL on
+            # the core schema and must be attributed like any other change (CORE-SYS-008).
+            _attribute_migration(conn, name, f"Apply migration {name} (sha256 {digest[:12]})")
             conn.execute(sql)
             conn.execute(
                 "INSERT INTO part11.schema_migration (name, sha256) VALUES (%s, %s)", (name, digest)
