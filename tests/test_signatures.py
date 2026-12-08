@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -16,6 +17,7 @@ from part11core.signatures import (
     record_signatures,
     sign_record,
 )
+from tests.conftest import bypass_controls
 from tests.test_identity import make_token, validator
 
 REVIEWER_OID = "aaaaaaaa-0000-4000-8000-000000000001"
@@ -24,7 +26,14 @@ BOTH_OID = "cccccccc-0000-4000-8000-000000000003"
 TABLE = "public.em_result"
 
 
-def principal(oid, roles, name="Jane Doe", username="jane.doe@client.example", auth_age=10):
+_auth_events = itertools.count()
+
+
+def principal(oid, roles, name="Jane Doe", username="jane.doe@client.example", auth_age=None):
+    """A freshly authenticated user. Each call is a distinct authentication event, because
+    every signature requires its own (CORE-SIG-010)."""
+    if auth_age is None:
+        auth_age = 10 + next(_auth_events)
     return validator().validate(
         make_token(
             oid=oid,
@@ -103,7 +112,7 @@ def test_database_enforces_reauthentication_window_independently(app_conn, auth_
     rid = new_record(app_conn)
     auth_time = datetime.now(timezone.utc) + timedelta(seconds=auth_time_offset)
     with pytest.raises(psycopg.Error, match="re-authentication within 300 seconds"):
-        with audited_transaction(app_conn, REVIEWER_OID, reason="sign"):
+        with audited_transaction(app_conn, REVIEWER_OID, reason="Electronic signature"):
             app_conn.execute(
                 "SELECT part11.sign_record(%s::regclass, %s, 1, 'REVIEWED', 'Jane Doe', 'jane', %s)",
                 (TABLE, rid, auth_time),
@@ -125,9 +134,8 @@ def test_signature_stops_applying_once_record_changes(app_conn):
 def test_content_altered_behind_the_controls_invalidates_signature(app_conn, owner_conn):
     rid = new_record(app_conn)
     sign_record(app_conn, reviewer(), TABLE, rid, 1, "REVIEWED")
-    with owner_conn.transaction():
-        owner_conn.execute("SET LOCAL session_replication_role = replica")
-        owner_conn.execute("UPDATE em_result SET cfu = 0 WHERE id = %s", (rid,))  # no version bump
+    bypass_controls(owner_conn, ["public.em_result"],
+                    "UPDATE em_result SET cfu = 0 WHERE id = %s", (rid,))  # no version bump
     (sig,) = record_signatures(app_conn, TABLE, rid)
     assert sig.applies_to_current is False
 
@@ -136,9 +144,8 @@ def test_content_altered_behind_the_controls_invalidates_signature(app_conn, own
 def test_signature_cannot_be_transferred_to_another_record(app_conn, owner_conn):
     rid_a, rid_b = new_record(app_conn, cfu=1), new_record(app_conn, cfu=2)
     sign_record(app_conn, reviewer(), TABLE, rid_a, 1, "REVIEWED")
-    with owner_conn.transaction():
-        owner_conn.execute("SET LOCAL session_replication_role = replica")
-        owner_conn.execute("UPDATE part11.signature SET record_id = %s", (rid_b,))
+    bypass_controls(owner_conn, ["part11.signature"],
+                    "UPDATE part11.signature SET record_id = %s", (rid_b,))
     (moved,) = record_signatures(app_conn, TABLE, rid_b)
     assert moved.applies_to_current is False
     assert moved.verified is False
@@ -234,9 +241,8 @@ def test_deleted_records_and_unknown_meanings_cannot_be_signed(app_conn):
 def test_altered_signature_details_fail_verification(app_conn, owner_conn):
     rid = new_record(app_conn)
     sign_record(app_conn, reviewer(), TABLE, rid, 1, "REVIEWED")
-    with owner_conn.transaction():
-        owner_conn.execute("SET LOCAL session_replication_role = replica")
-        owner_conn.execute("UPDATE part11.signature SET signer_name = 'Someone Else'")
+    bypass_controls(owner_conn, ["part11.signature"],
+                    "UPDATE part11.signature SET signer_name = 'Someone Else'")
     (sig,) = record_signatures(app_conn, TABLE, rid)
     assert sig.verified is False
 

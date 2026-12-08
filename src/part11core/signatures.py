@@ -84,17 +84,20 @@ def sign_record(
     window = None
     try:
         with audited_transaction(conn, signer.actor, reason=f"Electronic signature: {meaning}"):
-            window = conn.execute(
-                "SELECT part11.setting_int('signature_reauth_seconds')"
-            ).fetchone()[0]
+            # Read as text so a corrupted setting cannot crash here; the database refuses
+            # to sign with invalid settings (P1211) and that refusal is what callers see.
+            setting = conn.execute(
+                "SELECT value FROM part11.setting WHERE key = 'signature_reauth_seconds'"
+            ).fetchone()
+            window = int(setting[0]) if setting and setting[0].strip().isdigit() else None
             row = conn.execute(
                 "SELECT part11.sign_record(%s::regclass, %s, %s, %s, %s, %s, %s, %s)",
                 (table, str(record_id), expected_version, meaning, signer.printed_name,
                  signer.username, auth_time, comment),
             ).fetchone()
     except psycopg.Error as exc:
-        if exc.sqlstate == errors.REAUTH_REQUIRED:
-            raise ReauthenticationRequired(window) from None
+        if exc.sqlstate in (errors.REAUTH_REQUIRED, errors.AUTHENTICATION_REUSED):
+            raise ReauthenticationRequired(window or 0) from None
         if errors.is_control_error(exc.sqlstate):
             raise SignatureRejected(exc.diag.message_primary or str(exc)) from None
         raise

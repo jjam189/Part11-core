@@ -1,7 +1,7 @@
 """Hash chain: verification passes on an intact trail and detects tampering.
 
-Tampering is simulated as a superuser with triggers bypassed (session_replication_role =
-replica), the strongest attacker the database itself can host.
+Tampering is simulated as a superuser who disables the control triggers, edits data and
+restores the triggers: the strongest attacker the database itself can host.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import pytest
 
 from part11core import audit_chain_head, audited_transaction, verify_audit_chain
+from tests.conftest import bypass_controls
 
 USER = "jane.doe@client.example"
 
@@ -29,9 +30,7 @@ def build_history(conn, n=5):
 
 
 def tamper(owner_conn, sql):
-    with owner_conn.transaction():
-        owner_conn.execute("SET LOCAL session_replication_role = replica")
-        owner_conn.execute(sql)
+    bypass_controls(owner_conn, ["part11.audit_log"], sql)
 
 
 @pytest.mark.req("CORE-AUD-006")

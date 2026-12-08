@@ -20,6 +20,7 @@ The audit actor always comes from the validated token, never from the request bo
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
@@ -38,6 +39,11 @@ from part11core.signatures import DEFAULT_SIGNING_ROLES, sign_record
 
 __all__ = ["Part11", "Principal"]
 
+# Security events (failed authentication, refused authorization, refused signatures) are
+# logged here without tokens or personal data beyond the stable actor ID. Ship this logger
+# to the client's central log store with the deployment (CORE-SYS-004).
+security_log = logging.getLogger("part11core.security")
+
 
 class Part11:
     def __init__(self, validator: TokenValidator, dsn: str, signing_roles=DEFAULT_SIGNING_ROLES):
@@ -49,6 +55,7 @@ class Part11:
         header = request.headers.get("Authorization", "")
         scheme, _, token = header.partition(" ")
         if scheme.lower() != "bearer" or not token:
+            security_log.warning("authentication failed: no bearer token (path=%s)", request.url.path)
             raise HTTPException(
                 status.HTTP_401_UNAUTHORIZED,
                 "bearer token required",
@@ -57,9 +64,12 @@ class Part11:
         try:
             return self.validator.validate(token.strip())
         except AuthenticationError as exc:
+            # The reason is logged for investigation but not returned, so callers cannot use
+            # the API to learn which check a forged token failed.
+            security_log.warning("authentication failed: %s (path=%s)", exc, request.url.path)
             raise HTTPException(
                 status.HTTP_401_UNAUTHORIZED,
-                str(exc),
+                "invalid or expired token",
                 headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
             ) from None
 
@@ -68,6 +78,7 @@ class Part11:
             try:
                 require_role(user, *roles)
             except AuthorizationError as exc:
+                security_log.warning("authorization refused: actor=%s %s", user.actor, exc)
                 raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
             return user
 
@@ -102,6 +113,7 @@ class Part11:
                     signing_roles=self.signing_roles,
                 )
             except ReauthenticationRequired as exc:
+                security_log.info("signature needs re-authentication: actor=%s", user.actor)
                 raise HTTPException(
                     status.HTTP_401_UNAUTHORIZED,
                     str(exc),
@@ -113,6 +125,8 @@ class Part11:
                     },
                 ) from None
             except AuthorizationError as exc:
+                security_log.warning("signature refused: actor=%s %s", user.actor, exc)
                 raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
             except SignatureRejected as exc:
+                security_log.warning("signature refused: actor=%s %s", user.actor, exc)
                 raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None

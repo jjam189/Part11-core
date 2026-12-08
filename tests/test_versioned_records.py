@@ -104,5 +104,5 @@ def test_truncate_of_regulated_table_is_blocked(app_conn, owner_conn):
 @pytest.mark.req("CORE-REC-005")
 def test_register_table_rejects_table_missing_required_columns(owner_conn):
     owner_conn.execute("CREATE TABLE public.bad_table (id uuid PRIMARY KEY)")
-    with pytest.raises(psycopg.Error, match="missing required column"):
+    with pytest.raises(psycopg.Error, match="required column"):
         owner_conn.execute("SELECT part11.register_table('public.bad_table')")

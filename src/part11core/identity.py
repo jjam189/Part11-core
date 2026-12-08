@@ -24,6 +24,7 @@ from part11core.errors import AuthenticationError, AuthorizationError
 
 ALLOWED_ALGORITHMS = ("RS256",)  # CORE-IAM-002: asymmetric signatures only, never "none"
 CLOCK_SKEW_SECONDS = 60
+MAX_TOKEN_LIFETIME_SECONDS = 24 * 3600  # Entra issues 60 to 90 minute tokens by default
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,7 @@ class IdentityConfig:
     name_claim: str = "name"
     username_claim: str = "preferred_username"
     tenant_id: str | None = None         # Entra: must match the "tid" claim when set
+    required_scope: str | None = None    # delegated scope the token must carry, if set
     role_map: Mapping[str, str] = field(default_factory=dict)  # IdP role value -> app role;
                                                                # empty grants no roles
 
@@ -47,6 +49,7 @@ class IdentityConfig:
         tenant_id: str,
         audience: str,
         role_map: Mapping[str, str] | None = None,
+        required_scope: str | None = "access_as_user",
     ) -> "IdentityConfig":
         return cls(
             issuer=f"https://login.microsoftonline.com/{tenant_id}/v2.0",
@@ -54,6 +57,7 @@ class IdentityConfig:
             jwks_url=f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys",
             tenant_id=tenant_id,
             role_map=dict(role_map or {}),
+            required_scope=required_scope,
         )
 
     @classmethod
@@ -137,8 +141,26 @@ class TokenValidator:
         except jwt.PyJWTError as exc:
             raise AuthenticationError(f"token rejected: {exc}") from None
 
+        iat, exp = _int_or_none(claims.get("iat")), _int_or_none(claims.get("exp"))
+        if iat is None or exp is None or exp - iat > MAX_TOKEN_LIFETIME_SECONDS:
+            raise AuthenticationError("token lifetime exceeds the allowed maximum")
+        auth_time = _int_or_none(claims.get("auth_time"))
+        if auth_time is not None and auth_time > iat + CLOCK_SKEW_SECONDS:
+            raise AuthenticationError("token claims an authentication after it was issued")
+
         if cfg.tenant_id is not None and claims.get("tid") != cfg.tenant_id:
             raise AuthenticationError("token was issued for a different tenant")
+
+        # CORE-IAM-006: only delegated access tokens issued to a person. Application-only
+        # tokens and ID tokens carry no delegated scopes ("scp") and are refused, so neither
+        # a service principal nor a replayed sign-in token can act as a user.
+        if claims.get("idtyp") == "app":
+            raise AuthenticationError("application tokens cannot act as a user")
+        scopes = _scopes(claims.get("scp"))
+        if not scopes:
+            raise AuthenticationError("token carries no delegated scopes; a user access token is required")
+        if cfg.required_scope is not None and cfg.required_scope not in scopes:
+            raise AuthenticationError(f"token lacks the required scope {cfg.required_scope!r}")
 
         actor = claims.get(cfg.actor_claim)
         if not isinstance(actor, str) or not actor.strip():
@@ -152,8 +174,8 @@ class TokenValidator:
             printed_name=printed_name,
             username=str(claims.get(cfg.username_claim) or ""),
             roles=map_roles(claims.get(cfg.roles_claim), cfg.role_map),
-            auth_time=_int_or_none(claims.get("auth_time")),
-            issued_at=_int_or_none(claims.get("iat")),
+            auth_time=auth_time,
+            issued_at=iat,
             claims=claims,
         )
 
@@ -173,6 +195,15 @@ def require_role(principal: Principal, *roles: str) -> None:
     """Raise AuthorizationError unless the principal holds at least one of ``roles``."""
     if not any(principal.has_role(r) for r in roles):
         raise AuthorizationError(f"requires one of: {', '.join(roles)}")
+
+
+def _scopes(raw: Any) -> frozenset[str]:
+    """Entra sends scopes as one space-separated string; Okta sends a list."""
+    if isinstance(raw, str):
+        return frozenset(raw.split())
+    if isinstance(raw, list):
+        return frozenset(v for v in raw if isinstance(v, str) and v)
+    return frozenset()
 
 
 def _int_or_none(value: Any) -> int | None:

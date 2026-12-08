@@ -1,0 +1,73 @@
+"""Audit trail review (21 CFR 11.10(e): audit trails available for review and copying).
+
+``record_history`` returns a record's full history in a form a reviewer can read: who, what,
+when and why, with each changed field's previous and new value. ``verify_controls`` confirms
+that the database controls themselves are intact.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any
+
+import psycopg
+
+# Bookkeeping columns that change on every write and add nothing to a reviewer's view
+_HIDDEN_FIELDS = frozenset({"version"})
+
+
+@dataclass(frozen=True)
+class FieldChange:
+    field: str
+    old: Any
+    new: Any
+
+
+@dataclass(frozen=True)
+class AuditEntry:
+    entry_id: int
+    occurred_at: datetime
+    actor: str
+    action: str
+    reason: str | None
+    record_version: int
+    changes: tuple[FieldChange, ...] = field(default_factory=tuple)
+    data: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True)
+class ControlProblem:
+    object_name: str
+    problem: str
+
+
+def record_history(conn: psycopg.Connection, table: str, record_id: str) -> list[AuditEntry]:
+    """Every audit entry for one record, oldest first, including signatures."""
+    rows = conn.execute(
+        "SELECT a.id, a.occurred_at, a.actor, a.action, a.reason, a.record_version,"
+        " a.old_data, a.new_data"
+        " FROM part11.audit_log a"
+        " JOIN part11.regulated_table rt ON rt.table_name = a.table_name"
+        " WHERE rt.table_oid = %s::regclass AND a.record_id = %s"
+        " ORDER BY a.id",
+        (table, str(record_id)),
+    ).fetchall()
+    entries = []
+    for entry_id, at, actor, action, reason, version, old, new in rows:
+        changes: tuple[FieldChange, ...] = ()
+        if action in ("INSERT", "UPDATE", "SOFT_DELETE"):
+            old = old or {}
+            changes = tuple(
+                FieldChange(k, old.get(k), new.get(k))
+                for k in sorted(set(old) | set(new))
+                if k not in _HIDDEN_FIELDS and old.get(k) != new.get(k)
+            )
+        entries.append(AuditEntry(entry_id, at, actor, action, reason, version, changes, new))
+    return entries
+
+
+def verify_controls(conn: psycopg.Connection) -> list[ControlProblem]:
+    """Return every problem with the database controls. An empty list means all intact."""
+    rows = conn.execute("SELECT object_name, problem FROM part11.verify_controls()").fetchall()
+    return [ControlProblem(r[0], r[1]) for r in rows]

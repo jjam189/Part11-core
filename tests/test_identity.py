@@ -49,6 +49,7 @@ def make_token(key=IDP_KEY, alg="RS256", **overrides) -> str:
         "name": "Jane Doe",
         "preferred_username": "jane.doe@client.example",
         "roles": ["EM.Reviewer"],
+        "scp": "access_as_user",
         "iat": now,
         "nbf": now,
         "exp": now + 3600,

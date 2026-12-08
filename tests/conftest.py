@@ -86,3 +86,21 @@ def app_conn(database):
         _dsn_with(dbname=database, user=APP_ROLE, password=APP_PASSWORD), autocommit=True
     ) as conn:
         yield conn
+
+
+def bypass_controls(owner_conn, tables, sql, params=None):
+    """Simulate a database superuser tampering with data: disable the control triggers on
+    ``tables``, run ``sql``, and restore the triggers, all in one transaction so the control
+    state afterwards looks untouched. Detection must come from the chain, signatures or
+    anchors, not from the triggers."""
+    with owner_conn.transaction():
+        for table in tables:
+            owner_conn.execute(f"ALTER TABLE {table} DISABLE TRIGGER USER")
+        owner_conn.execute(sql, params)
+        for table in tables:
+            names = owner_conn.execute(
+                "SELECT tgname FROM pg_trigger WHERE tgrelid = %s::regclass AND NOT tgisinternal",
+                (table,),
+            ).fetchall()
+            for (name,) in names:
+                owner_conn.execute(f'ALTER TABLE {table} ENABLE ALWAYS TRIGGER "{name}"')
