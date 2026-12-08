@@ -106,36 +106,49 @@ SigningKeyResolver = Callable[[str], Any]
 
 
 JWKS_MIN_REFRESH_SECONDS = 60
+JWKS_FETCH_TIMEOUT_SECONDS = 5
 
 
-def jwks_key_resolver(jwks_url: str, min_refresh_seconds: float = JWKS_MIN_REFRESH_SECONDS) -> SigningKeyResolver:
+def jwks_key_resolver(jwks_url: str, min_refresh_seconds: float = JWKS_MIN_REFRESH_SECONDS,
+                      timeout: float = JWKS_FETCH_TIMEOUT_SECONDS) -> SigningKeyResolver:
     """Resolve signing keys from the identity provider's published JWKS (CORE-IAM-002).
 
-    The key set is cached. A token naming an unknown key ID triggers at most one refetch per
-    ``min_refresh_seconds`` (key rotation); otherwise it is refused without a network call, so
-    unauthenticated callers cannot make the service hammer the identity provider.
+    Every fetch of the key set, the first one included, goes through one limiter: at most
+    one fetch per ``min_refresh_seconds``, with a short timeout. The last key set fetched
+    successfully is kept and used while the identity provider cannot be reached. A token
+    naming a key that is not in the key set is refused without a network call unless a
+    fetch is due, so unauthenticated callers cannot make the service hammer the identity
+    provider, during an outage or otherwise.
     """
-    client = jwt.PyJWKClient(jwks_url, cache_keys=False, cache_jwk_set=True, lifespan=3600)
+    client = jwt.PyJWKClient(jwks_url, cache_keys=False, cache_jwk_set=False, timeout=timeout)
     lock = threading.Lock()
-    last_refresh = [float("-inf")]
+    state = {"keys": None, "last_attempt": float("-inf")}
 
-    def find(kid: str | None, refresh: bool):
-        for key in client.get_signing_keys(refresh=refresh):
+    def fetch_if_due() -> None:
+        with lock:
+            now = time.monotonic()
+            if now - state["last_attempt"] < min_refresh_seconds:
+                return
+            state["last_attempt"] = now
+            try:
+                state["keys"] = client.get_signing_keys(refresh=True)
+            except jwt.PyJWTError:
+                pass  # keep the last good key set; the caller refuses the token if it has none
+
+    def find(kid: str | None):
+        for key in state["keys"] or ():
             if key.key_id == kid:
                 return key.key
         return None
 
     def resolve(token: str):
         kid = jwt.get_unverified_header(token).get("kid")
-        key = find(kid, refresh=False)
-        if key is not None:
-            return key
-        with lock:
-            now = time.monotonic()
-            if now - last_refresh[0] < min_refresh_seconds:
-                raise AuthenticationError("token is signed with an unknown key")
-            last_refresh[0] = now
-        key = find(kid, refresh=True)
+        if state["keys"] is None:
+            fetch_if_due()
+        key = find(kid)
+        if key is None:
+            fetch_if_due()      # key rotation, at most once per interval
+            key = find(kid)
         if key is None:
             raise AuthenticationError("token is signed with an unknown key")
         return key

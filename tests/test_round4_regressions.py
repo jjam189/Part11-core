@@ -158,10 +158,10 @@ def test_types_outside_the_allowlist_cannot_be_registered(owner_conn, column):
 @pytest.mark.parametrize("ddl, expected", [
     # A built-in that runs arbitrary SQL: no dependency is recorded for the function it calls
     ("ALTER TABLE public.em_result ADD CONSTRAINT x CHECK (query_to_xml('SELECT ' || cfu, false, false, '') IS NOT NULL)",
-     "can run arbitrary SQL"),
+     "query_to_xml, which is not on the allowlist"),
     # A volatile built-in that changes the session (here, the attribution)
     ("ALTER TABLE public.em_result ADD COLUMN note text DEFAULT set_config('part11.actor', 'someone', true)",
-     "volatile function set_config"),
+     "set_config, which is not on the allowlist"),
     # A custom operator: its function is not a direct dependency of the constraint
     ("CREATE FUNCTION public.ge(int, int) RETURNS boolean LANGUAGE sql IMMUTABLE AS 'SELECT $1 >= $2';"
      " CREATE OPERATOR public.### (LEFTARG = int, RIGHTARG = int, FUNCTION = public.ge);"
@@ -502,7 +502,7 @@ def test_verification_waiting_on_an_approved_rewrite_reports_nothing(database, a
     assert results["found"] == [], results
 
 
-@pytest.mark.req("CORE-SYS-009")
+@pytest.mark.req("CORE-AUD-011")
 @pytest.mark.parametrize("function", ["verify_records", "verify_controls"])
 def test_verification_refuses_to_run_on_a_stale_snapshot(app_conn, function):
     with app_conn.transaction():
@@ -585,7 +585,7 @@ def test_write_conflicts_become_503_with_retry_after(database):
     assert caught.value.status_code == 503 and caught.value.headers["Retry-After"] == "1"
 
 
-@pytest.mark.req("CORE-SYS-003")
+@pytest.mark.req("CORE-SIG-012")
 def test_missing_privilege_is_a_server_error_not_a_refused_signature(app_conn, owner_conn):
     rid = new_record(app_conn)
     owner_ddl(owner_conn, "REVOKE EXECUTE ON FUNCTION part11.sign_record(regclass, text, integer, text,"
@@ -604,29 +604,41 @@ def test_signing_keys_come_from_the_published_key_set_with_limited_refetching(mo
     fetches = []
     published = {**json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(ti.IDP_KEY.public_key())),
                  "kid": "key-1", "use": "sig", "alg": "RS256"}
+    outage = {"on": False}
 
     class FakeClient:
         def __init__(self, url, **kwargs):
+            assert kwargs["timeout"] <= 5
             self.url = url
 
         def get_signing_keys(self, refresh=False):
             fetches.append(refresh)
+            if outage["on"]:
+                raise jwt.PyJWKClientConnectionError("identity provider unreachable")
             return [jwt.PyJWK.from_dict(published)]
 
+    clock = {"now": 1000.0}
     monkeypatch.setattr(jwt, "PyJWKClient", FakeClient)
+    monkeypatch.setattr(identity.time, "monotonic", lambda: clock["now"])
     resolve = identity.jwks_key_resolver("https://login.example/keys", min_refresh_seconds=60)
     validator = identity.TokenValidator(ti.CONFIG, key_resolver=resolve)
 
     claims = jwt.decode(ti.make_token(), options={"verify_signature": False})
     good = jwt.encode(claims, ti.IDP_KEY, algorithm="RS256", headers={"kid": "key-1"})
-    assert validator.validate(good).actor == ti.USER_OID
-    assert fetches == [False]
     unknown = jwt.encode(claims, ti.IDP_KEY, algorithm="RS256", headers={"kid": "rotated"})
-    with pytest.raises(identity.AuthenticationError):
-        validator.validate(unknown)        # one refetch is allowed for key rotation...
-    with pytest.raises(identity.AuthenticationError):
-        validator.validate(unknown)        # ...but not another within the minimum interval
-    assert fetches == [False, False, True, False]
+    assert validator.validate(good).actor == ti.USER_OID
+    assert len(fetches) == 1                      # the first fetch
+    for _ in range(10):                            # unknown keys within the interval: no fetches
+        with pytest.raises(identity.AuthenticationError):
+            validator.validate(unknown)
+    assert len(fetches) == 1
+    clock["now"] += 61
+    outage["on"] = True
+    for _ in range(10):                            # during an outage: one attempt, then none
+        with pytest.raises(identity.AuthenticationError):
+            validator.validate(unknown)
+    assert len(fetches) == 2
+    assert validator.validate(good).actor == ti.USER_OID   # the last good key set still works
 
 
 # ---------------------------------------------------------------------------
@@ -644,7 +656,6 @@ def test_core_objects_owned_by_another_role_are_reported(app_conn, owner_conn):
     assert "core object is not owned by the core schema owner" in problems(app_conn)
 
 
-@pytest.mark.req("CORE-SIG-002")
 def test_signing_finds_the_record_through_its_primary_key(app_conn, owner_conn):
     """Signing must not scan the table: measured from PostgreSQL's own scan counters."""
     rid = new_record(app_conn)
@@ -671,7 +682,7 @@ def test_signing_finds_the_record_through_its_primary_key(app_conn, owner_conn):
 # ---------------------------------------------------------------------------
 @pytest.mark.req("CORE-SYS-001")
 def test_upgrade_from_0_7_0_keeps_every_check_clean(app_login_role):
-    """Install 0.7.0 (migrations 001 to 007), use it, then upgrade to 0.8.0."""
+    """Install 0.7.0 (migrations 001 to 007), use it, then upgrade to the current version."""
     import uuid
 
     from part11core import apply_migrations, db
@@ -690,17 +701,19 @@ def test_upgrade_from_0_7_0_keeps_every_check_clean(app_login_role):
                 apply_migrations(owner)
         finally:
             db._migration_files = original
-        with psycopg.connect(_dsn_with(dbname=name), autocommit=True) as owner:
+        from tests.conftest import legacy_schema
+
+        with legacy_schema(), psycopg.connect(_dsn_with(dbname=name), autocommit=True) as owner:
             owner.execute('CREATE SCHEMA "QC Lab"')
             owner.execute('GRANT USAGE ON SCHEMA "QC Lab" TO part11_app')
             owner.execute(f'CREATE TABLE "QC Lab"."Batch" {TABLE_DDL}')
             register(owner, '"QC Lab"."Batch"')
-        with psycopg.connect(app_dsn(name), autocommit=True) as app:
+        with legacy_schema(), psycopg.connect(app_dsn(name), autocommit=True) as app:
             with audited_transaction(app, TECH):
                 app.execute('INSERT INTO "QC Lab"."Batch" (id, cfu) VALUES (1, 2)')
             sign_record(app, reviewer(), '"QC Lab"."Batch"', "1", 1, "REVIEWED")
         with psycopg.connect(_dsn_with(dbname=name)) as owner:
-            assert apply_migrations(owner) == ["008_scope_and_detection.sql"]
+            assert apply_migrations(owner) == ["008_scope_and_detection.sql", "009_allowlists_and_verification.sql"]
         with psycopg.connect(app_dsn(name), autocommit=True) as app:
             assert problems(app) == [] and verify_records(app) == []
             assert verify_function_integrity(app) == []
@@ -736,7 +749,7 @@ def test_chain_stays_intact_across_savepoints_and_a_tampered_position_hint(app_c
     assert verify_records(app_conn) == []
 
 
-@pytest.mark.req("CORE-AUD-005")
+@pytest.mark.req("CORE-AUD-006")
 def test_bulk_writes_in_one_transaction_scale_linearly(app_conn):
     """Each audit entry costs the same however many came before it in the transaction."""
     def timed(n):

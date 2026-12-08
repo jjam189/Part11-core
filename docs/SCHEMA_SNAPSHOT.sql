@@ -101,6 +101,7 @@ CREATE OR REPLACE FUNCTION part11.audit_chain_head()
  LANGUAGE sql
  STABLE SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$ SELECT last_id, last_hash FROM part11.chain_state WHERE last_id > 0 $function$;
 
 CREATE OR REPLACE FUNCTION part11.audit_row_hash(p_prev_hash text, p_id bigint, p_occurred_at timestamp with time zone, p_actor text, p_reason text, p_table_name text, p_record_id text, p_action text, p_record_version integer, p_old_data jsonb, p_new_data jsonb)
@@ -108,6 +109,7 @@ CREATE OR REPLACE FUNCTION part11.audit_row_hash(p_prev_hash text, p_id bigint, 
  LANGUAGE sql
  STABLE
  SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$
     SELECT encode(sha256(convert_to(concat_ws(E'\x1f',
         p_prev_hash,
@@ -129,10 +131,96 @@ CREATE OR REPLACE FUNCTION part11.audited_structure(p_table_name text)
  LANGUAGE sql
  STABLE
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$
     SELECT a.new_data -> 'structure' FROM part11.audit_log a
     WHERE a.action IN ('DDL', 'CONFIG') AND a.table_name = p_table_name AND a.new_data ? 'structure'
     ORDER BY a.id DESC LIMIT 1
+$function$;
+
+CREATE OR REPLACE FUNCTION part11.builtin_fingerprint()
+ RETURNS text
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+ SET "TimeZone" TO 'UTC'
+ SET "DateStyle" TO 'ISO, YMD'
+ SET extra_float_digits TO '3'
+AS $function$
+    SELECT md5(string_agg(x, E'\n' ORDER BY x)) FROM (
+        SELECT format('proc %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s %s', p.oid, p.proname, p.pronamespace,
+                      p.prolang, md5(p.prosrc), p.probin, p.provolatile, p.proisstrict, p.prosecdef,
+                      p.proconfig, p.proretset, p.prorettype, p.proargtypes, p.prokind,
+                      p.prosupport::oid, md5(coalesce(p.prosqlbody::text, ''))) AS x
+        FROM pg_proc p WHERE p.oid < 16384
+        UNION ALL
+        SELECT format('oper %s %s %s %s %s %s', o.oid, o.oprname, o.oprleft, o.oprright, o.oprresult, o.oprcode::oid)
+        FROM pg_operator o WHERE o.oid < 16384
+        UNION ALL
+        SELECT format('cast %s %s %s %s %s %s', c.oid, c.castsource, c.casttarget, c.castfunc, c.castcontext, c.castmethod)
+        FROM pg_cast c WHERE c.oid < 16384
+        UNION ALL
+        SELECT format('type %s %s %s %s %s %s %s %s %s %s %s', t.oid, t.typname, t.typinput::oid, t.typoutput::oid,
+                      t.typreceive::oid, t.typsend::oid, t.typmodin::oid, t.typmodout::oid,
+                      t.typsubscript::oid, t.typlen, t.typbyval)
+        FROM pg_type t WHERE t.oid < 16384
+        UNION ALL
+        SELECT format('opclass %s %s %s %s', c.oid, c.opcmethod, c.opcfamily, c.opcintype)
+        FROM pg_opclass c WHERE c.oid < 16384
+        UNION ALL
+        SELECT format('amop %s %s %s %s %s %s', a.oid, a.amopfamily, a.amoplefttype, a.amoprighttype, a.amopstrategy, a.amopopr)
+        FROM pg_amop a WHERE a.oid < 16384
+        UNION ALL
+        SELECT format('amproc %s %s %s %s %s %s', a.oid, a.amprocfamily, a.amproclefttype, a.amprocrighttype, a.amprocnum, a.amproc::oid)
+        FROM pg_amproc a WHERE a.oid < 16384
+        UNION ALL
+        SELECT format('am %s %s %s', a.oid, a.amname, a.amhandler::oid) FROM pg_am a WHERE a.oid < 16384
+        UNION ALL
+        SELECT format('lang %s %s %s %s', l.oid, l.lanplcallfoid, l.laninline, l.lanvalidator)
+        FROM pg_language l WHERE l.oid < 16384
+    ) s
+$function$;
+
+CREATE OR REPLACE FUNCTION part11.catalog_flag_problems(p_oid oid)
+ RETURNS SETOF text
+ LANGUAGE sql
+ STABLE
+ SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+AS $function$
+    SELECT 'cached catalog flags in pg_class do not match the catalog (' || string_agg(f, ', ') || '), so some constraints, triggers, indexes or rules may not be enforced'
+    FROM (
+        SELECT 'relchecks' AS f FROM pg_class c WHERE c.oid = p_oid
+           AND c.relchecks <> (SELECT count(*) FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'c')
+        UNION ALL
+        SELECT 'relhastriggers' FROM pg_class c WHERE c.oid = p_oid
+           AND NOT c.relhastriggers AND EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid)
+        UNION ALL
+        SELECT 'relhasindex' FROM pg_class c WHERE c.oid = p_oid
+           AND NOT c.relhasindex AND EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid)
+        UNION ALL
+        SELECT 'relhasrules' FROM pg_class c WHERE c.oid = p_oid
+           AND NOT c.relhasrules AND EXISTS (SELECT 1 FROM pg_rewrite w WHERE w.ev_class = c.oid AND w.rulename <> '_RETURN')
+    ) s
+    HAVING count(*) > 0
+$function$;
+
+CREATE OR REPLACE FUNCTION part11.chain_state_guard()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+AS $function$
+BEGIN
+    PERFORM part11.current_actor();
+    IF TG_OP <> 'UPDATE'
+       OR current_setting('part11.chain_writing', true) IS DISTINCT FROM txid_current()::text THEN
+        RAISE EXCEPTION 'part11: the chain state can be changed only by the audit trail'
+            USING ERRCODE = 'P1112';
+    END IF;
+    RETURN NEW;
+END
 $function$;
 
 CREATE OR REPLACE FUNCTION part11.config_after_change()
@@ -145,6 +233,7 @@ CREATE OR REPLACE FUNCTION part11.config_after_change()
  SET "IntervalStyle" TO 'postgres'
  SET extra_float_digits TO '3'
  SET bytea_output TO 'hex'
+ SET standard_conforming_strings TO 'on'
 AS $function$
 DECLARE
     v_old jsonb := CASE WHEN TG_OP = 'INSERT' THEN NULL ELSE to_jsonb(OLD) END;
@@ -173,12 +262,14 @@ CREATE OR REPLACE FUNCTION part11.content_hash(p_content jsonb)
  LANGUAGE sql
  IMMUTABLE
  SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$ SELECT encode(sha256(convert_to(p_content::text, 'UTF8')), 'hex') $function$;
 
 CREATE OR REPLACE FUNCTION part11.current_actor()
  RETURNS text
  LANGUAGE plpgsql
  SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$
 DECLARE
     v_actor text := nullif(btrim(current_setting('part11.actor', true)), '');
@@ -200,6 +291,7 @@ CREATE OR REPLACE FUNCTION part11.ddl_change_control()
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
  SET "TimeZone" TO 'UTC'
  SET "DateStyle" TO 'ISO, YMD'
  SET "IntervalStyle" TO 'postgres'
@@ -211,10 +303,19 @@ DECLARE
     v_table    text;
     v_oid      oid;
     v_live     text;
-    v_problems text;
+    v_new      text[];
+    v_accepted text[];
+    v_extra    text[];
+    v_changed  text;
 BEGIN
     FOR r IN SELECT * FROM pg_event_trigger_ddl_commands() LOOP
-        -- Renaming a schema renames every regulated table in it
+        IF r.schema_name = 'pg_catalog' THEN
+            PERFORM part11.write_audit('part11', coalesce(r.object_identity, r.command_tag), 'DDL', 0, 'null'::jsonb,
+                jsonb_build_object('command_tag', r.command_tag, 'object_type', r.object_type,
+                                   'object_identity', r.object_identity, 'pg_catalog', true));
+            CONTINUE;
+        END IF;
+
         IF r.classid = 'pg_namespace'::regclass AND EXISTS (
             SELECT 1 FROM part11.regulated_table rt JOIN pg_class c ON c.oid = rt.table_oid
             JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -224,6 +325,7 @@ BEGIN
         END IF;
 
         v_table := NULL;
+        v_oid := NULL;
         SELECT rt.table_name, rt.table_oid INTO v_table, v_oid
         FROM part11.regulated_table rt
         WHERE rt.table_oid = part11.ddl_target_table(r.classid, r.objid);
@@ -231,19 +333,40 @@ BEGIN
             CONTINUE;
         END IF;
 
+        v_new := NULL;
         IF v_table IS NOT NULL AND EXISTS (SELECT 1 FROM pg_class WHERE oid = v_oid) THEN
+            EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', v_oid::regclass);
             SELECT format('%I.%I', n.nspname, c.relname) INTO v_live
             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.oid = v_oid;
             IF v_live <> v_table THEN
                 RAISE EXCEPTION 'part11: regulated table % cannot be renamed or moved to another schema', v_table
                     USING ERRCODE = 'P1303';
             END IF;
-            -- Prevention as well as detection: the change may not break the regulated-table
-            -- rules (CORE-REC-005, CORE-SYS-010)
-            SELECT string_agg(p, '; ') INTO v_problems FROM part11.table_problems(v_oid) AS p;
-            IF v_problems IS NOT NULL THEN
-                RAISE EXCEPTION 'part11: this change would break the rules for regulated table %: %', v_table, v_problems
+            IF EXISTS (
+                SELECT 1 FROM unnest(ARRAY['part11_before_write', 'part11_no_delete',
+                                           'part11_no_truncate', 'part11_after_write']) AS g(tg)
+                WHERE NOT EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = v_oid
+                                  AND t.tgname = g.tg AND t.tgenabled = 'A')) THEN
+                RAISE EXCEPTION 'part11: the core control triggers on regulated table % cannot be dropped or disabled', v_table
                     USING ERRCODE = 'P1303';
+            END IF;
+            SELECT coalesce(array_agg(p ORDER BY p), '{}') INTO v_new FROM part11.table_problems(v_oid) AS p;
+            SELECT coalesce(array(SELECT jsonb_array_elements_text(a.new_data -> 'accepted_problems')), '{}')
+            INTO v_accepted
+            FROM part11.audit_log a
+            WHERE a.table_name = v_table AND a.action IN ('DDL', 'CONFIG') AND a.new_data ? 'accepted_problems'
+            ORDER BY a.id DESC LIMIT 1;
+            v_extra := array(SELECT unnest(v_new) EXCEPT SELECT unnest(coalesce(v_accepted, '{}')));
+            IF cardinality(v_extra) > 0 THEN
+                RAISE EXCEPTION 'part11: this change would break the rules for regulated table %: %', v_table,
+                    array_to_string(v_extra, '; ') USING ERRCODE = 'P1303';
+            END IF;
+            IF r.command_tag = 'ALTER TABLE' THEN
+                v_changed := part11.first_changed_record(v_oid, v_table);
+                IF v_changed IS NOT NULL THEN
+                    RAISE EXCEPTION 'part11: this change would alter recorded values in regulated table % (record %). Add a new column and copy values with audited updates instead.', v_table, v_changed
+                        USING ERRCODE = 'P1307';
+                END IF;
             END IF;
         END IF;
 
@@ -256,10 +379,20 @@ BEGIN
                                'object_identity', r.object_identity)
             || CASE WHEN v_oid IS NOT NULL AND v_table IS NOT NULL
                          AND EXISTS (SELECT 1 FROM pg_class WHERE oid = v_oid)
-                    THEN jsonb_build_object('structure', part11.table_structure(v_oid))
+                    THEN jsonb_build_object('structure', part11.table_structure(v_oid),
+                                            'accepted_problems', to_jsonb(coalesce(v_new, '{}')))
                     ELSE '{}'::jsonb END
         );
     END LOOP;
+
+    IF EXISTS (
+        SELECT 1 FROM part11.regulated_table rt
+        WHERE EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = rt.table_oid OR i.inhparent = rt.table_oid)
+           OR EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass
+                      AND d.objid = rt.table_oid AND d.deptype = 'e')) THEN
+        RAISE EXCEPTION 'part11: a regulated table cannot take part in inheritance or partitioning or belong to an extension'
+            USING ERRCODE = 'P1303';
+    END IF;
 END
 $function$;
 
@@ -268,6 +401,7 @@ CREATE OR REPLACE FUNCTION part11.ddl_drop_control()
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
  SET "TimeZone" TO 'UTC'
  SET "DateStyle" TO 'ISO, YMD'
  SET "IntervalStyle" TO 'postgres'
@@ -280,6 +414,12 @@ DECLARE
     v_oid   oid;
 BEGIN
     FOR r IN SELECT * FROM pg_event_trigger_dropped_objects() LOOP
+        IF r.schema_name = 'pg_catalog' THEN
+            PERFORM part11.write_audit('part11', coalesce(r.object_identity, r.object_type), 'DDL', 0, 'null'::jsonb,
+                jsonb_build_object('command_tag', tg_tag, 'object_type', r.object_type,
+                                   'object_identity', r.object_identity, 'dropped', true, 'pg_catalog', true));
+            CONTINUE;
+        END IF;
         v_oid := NULL;
         v_table := NULL;
         IF r.classid = 'pg_class'::regclass AND r.object_type = 'table' THEN
@@ -303,6 +443,15 @@ BEGIN
         IF v_table IS NULL AND r.schema_name IS DISTINCT FROM 'part11' THEN
             CONTINUE;
         END IF;
+        IF v_table IS NOT NULL AND r.object_type = 'table' THEN
+            RAISE EXCEPTION 'part11: regulated table % cannot be dropped; its records must be retained', v_table
+                USING ERRCODE = 'P1303';
+        END IF;
+        IF v_table IS NOT NULL AND r.object_type = 'trigger' AND array_length(r.address_names, 1) >= 3
+           AND r.address_names[3] IN ('part11_before_write', 'part11_no_delete', 'part11_no_truncate', 'part11_after_write') THEN
+            RAISE EXCEPTION 'part11: the core control triggers on regulated table % cannot be dropped', v_table
+                USING ERRCODE = 'P1303';
+        END IF;
         PERFORM part11.write_audit(
             coalesce(v_table, 'part11'),
             coalesce(r.object_identity, r.object_type),
@@ -321,10 +470,13 @@ $function$;
 CREATE OR REPLACE FUNCTION part11.ddl_start_control()
  RETURNS event_trigger
  LANGUAGE plpgsql
+ SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$
 BEGIN
-    IF tg_tag IN ('CREATE INDEX', 'DROP INDEX') AND current_query() ~* '\mconcurrently\M' THEN
+    IF tg_tag IN ('CREATE INDEX', 'DROP INDEX') AND current_query() ~* 'concurrently'
+       AND part11.sql_without_comments_or_literals(current_query()) ~* '\mindex\s+concurrently\M' THEN
         RAISE EXCEPTION 'part11: CREATE INDEX CONCURRENTLY and DROP INDEX CONCURRENTLY are refused: they cannot run inside an attributed transaction. Use the ordinary form inside an audited transaction.'
             USING ERRCODE = 'P1305';
     END IF;
@@ -336,34 +488,128 @@ CREATE OR REPLACE FUNCTION part11.ddl_target_table(p_classid oid, p_objid oid)
  LANGUAGE sql
  STABLE
  SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$
     SELECT CASE p_classid
         WHEN 'pg_class'::regclass THEN
-            coalesce((SELECT indrelid FROM pg_index WHERE indexrelid = p_objid), p_objid)
+            coalesce((SELECT indrelid FROM pg_index WHERE indexrelid = p_objid),
+                     (SELECT d.refobjid FROM pg_depend d JOIN pg_class s ON s.oid = d.objid
+                      WHERE d.classid = 'pg_class'::regclass AND d.objid = p_objid AND s.relkind = 'S'
+                        AND d.refclassid = 'pg_class'::regclass AND d.deptype IN ('a', 'i') LIMIT 1),
+                     p_objid)
         WHEN 'pg_trigger'::regclass THEN (SELECT tgrelid FROM pg_trigger WHERE oid = p_objid)
         WHEN 'pg_rewrite'::regclass THEN (SELECT ev_class FROM pg_rewrite WHERE oid = p_objid)
         WHEN 'pg_constraint'::regclass THEN (SELECT conrelid FROM pg_constraint WHERE oid = p_objid)
         WHEN 'pg_policy'::regclass THEN (SELECT polrelid FROM pg_policy WHERE oid = p_objid)
         WHEN 'pg_attrdef'::regclass THEN (SELECT adrelid FROM pg_attrdef WHERE oid = p_objid)
+        WHEN 'pg_statistic_ext'::regclass THEN (SELECT stxrelid FROM pg_statistic_ext WHERE oid = p_objid)
     END
+$function$;
+
+CREATE OR REPLACE FUNCTION part11.first_changed_record(p_oid oid, p_table_name text)
+ RETURNS text
+ LANGUAGE plpgsql
+ STABLE
+ SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+ SET "TimeZone" TO 'UTC'
+ SET "DateStyle" TO 'ISO, YMD'
+ SET "IntervalStyle" TO 'postgres'
+ SET extra_float_digits TO '3'
+ SET bytea_output TO 'hex'
+AS $function$
+DECLARE
+    v_id text;
+BEGIN
+    EXECUTE format($q$
+        WITH latest AS (
+            SELECT DISTINCT ON (a.record_id) a.record_id, a.new_data
+            FROM part11.audit_log a
+            WHERE a.table_name = $1 AND a.action IN ('INSERT', 'UPDATE', 'SOFT_DELETE', 'SCHEMA')
+            ORDER BY a.record_id, a.id DESC
+        )
+        SELECT latest.record_id FROM ONLY %s t JOIN latest ON latest.record_id = to_jsonb(t) ->> 'id'
+        WHERE EXISTS (
+            SELECT 1 FROM jsonb_each(latest.new_data) o JOIN jsonb_each(to_jsonb(t)) n ON n.key = o.key
+            WHERE o.key <> 'version' AND o.value::text IS DISTINCT FROM n.value::text)
+        ORDER BY 1 LIMIT 1
+    $q$, p_oid::regclass) INTO v_id USING p_table_name;
+    RETURN v_id;
+END
 $function$;
 
 CREATE OR REPLACE FUNCTION part11.genesis_hash()
  RETURNS text
  LANGUAGE sql
  IMMUTABLE
+ SET standard_conforming_strings TO 'on'
 AS $function$ SELECT repeat('0', 64) $function$;
+
+CREATE OR REPLACE FUNCTION part11.grant_verification_role()
+ RETURNS void
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+AS $function$
+DECLARE
+    f text;
+BEGIN
+    IF to_regrole('part11_verify') IS NULL THEN
+        RAISE EXCEPTION 'part11: role part11_verify does not exist; create it (CREATE ROLE part11_verify NOLOGIN) first';
+    END IF;
+    GRANT USAGE ON SCHEMA part11 TO part11_verify;
+    GRANT SELECT ON part11.audit_log, part11.chain_state, part11.regulated_table, part11.setting,
+        part11.signature, part11.signature_exclusion, part11.signature_meaning,
+        part11.schema_migration TO part11_verify;
+    FOREACH f IN ARRAY ARRAY['part11.verify_audit_chain()', 'part11.audit_chain_head()',
+                             'part11.verify_controls()', 'part11.verify_controls_global()',
+                             'part11.verify_controls_table(oid)', 'part11.verify_records()',
+                             'part11.verify_records_table(oid)', 'part11.verify_signatures()'] LOOP
+        EXECUTE format('GRANT EXECUTE ON FUNCTION %s TO part11_verify', f);
+    END LOOP;
+END
+$function$;
 
 CREATE OR REPLACE FUNCTION part11.is_safe_text(p_text text, p_allow_newline boolean DEFAULT false)
  RETURNS boolean
  LANGUAGE sql
  IMMUTABLE
  SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$
     SELECT CASE WHEN p_text IS NULL THEN NULL
                 ELSE (CASE WHEN p_allow_newline THEN replace(p_text, E'\n', '') ELSE p_text END)
-                     !~ '[\u0001-\u001f\u007f-\u009f؜᠎​‎‏ -‮⁠-⁤⁦-⁯﻿￹-￻]'
+                     !~ '[\u0001-\u001f\u007f-\u009f­͏؜ᅟᅠ឴឵᠎​‎‏ -‮⁠-⁯ㅤ﻿ﾠ￹-￻\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e00ff\U000e01f0-\U000e0fff]'
            END
+$function$;
+
+CREATE OR REPLACE FUNCTION part11.lock_chain()
+ RETURNS void
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+AS $function$
+BEGIN
+    PERFORM 1 FROM part11.chain_state FOR UPDATE;
+END
+$function$;
+
+CREATE OR REPLACE FUNCTION part11.rebaseline_builtins()
+ RETURNS text
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+AS $function$
+DECLARE
+    v_fingerprint text := part11.builtin_fingerprint();
+BEGIN
+    PERFORM part11.current_actor();
+    PERFORM part11.write_audit('part11.builtins', 'fingerprint', 'CONFIG', 0, 'null'::jsonb,
+        jsonb_build_object('fingerprint', v_fingerprint, 'server_version', current_setting('server_version')));
+    RETURN v_fingerprint;
+END
 $function$;
 
 CREATE OR REPLACE FUNCTION part11.rebaseline_table(p_table regclass)
@@ -371,6 +617,7 @@ CREATE OR REPLACE FUNCTION part11.rebaseline_table(p_table regclass)
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
  SET "TimeZone" TO 'UTC'
  SET "DateStyle" TO 'ISO, YMD'
  SET "IntervalStyle" TO 'postgres'
@@ -432,6 +679,7 @@ CREATE OR REPLACE FUNCTION part11.record_signatures(p_table regclass, p_record_i
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
  SET "TimeZone" TO 'UTC'
  SET "DateStyle" TO 'ISO, YMD'
  SET "IntervalStyle" TO 'postgres'
@@ -455,7 +703,7 @@ BEGIN
     SELECT format_type(a.atttypid, a.atttypmod) INTO v_idtype
     FROM pg_attribute a WHERE a.attrelid = v_oid AND a.attname = 'id';
     BEGIN
-        EXECUTE format('SELECT to_jsonb(t) FROM %s t WHERE t.id = CAST($1 AS %s) AND t.id::text = $1 ',
+        EXECUTE format('SELECT to_jsonb(t) FROM ONLY %s t WHERE t.id = CAST($1 AS %s) AND t.id::text = $1 ',
                        v_oid::regclass, v_idtype)
             INTO v_current USING p_record_id;
     EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range OR string_data_right_truncation THEN
@@ -495,6 +743,7 @@ CREATE OR REPLACE FUNCTION part11.register_table(p_table regclass)
  RETURNS void
  LANGUAGE plpgsql
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$
 DECLARE
     v_name     text;
@@ -502,6 +751,11 @@ DECLARE
     v_has_rows boolean;
     v_trigger  text;
 BEGIN
+    -- Under REPEATABLE READ or SERIALIZABLE the checks below would read a snapshot taken
+    -- before the lock, missing rows or changes committed while registration waited
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'part11: register a table in READ COMMITTED' USING ERRCODE = 'P1306';
+    END IF;
     -- Lock first, so nothing can change the table between the checks and the registration
     EXECUTE format('LOCK TABLE %s IN ACCESS EXCLUSIVE MODE', p_table);
 
@@ -552,14 +806,14 @@ BEGIN
             SELECT DISTINCT a.grantee FROM pg_class c, aclexplode(c.relacl) a
             WHERE c.oid = p_table AND a.grantee NOT IN (0, c.relowner)
         LOOP
-            EXECUTE format('REVOKE ALL ON %s FROM %I', p_table, g.grantee::regrole::text);
+            EXECUTE format('REVOKE ALL ON %s FROM %I', p_table, pg_get_userbyid(g.grantee));
         END LOOP;
         FOR g IN
             SELECT DISTINCT at.attname, a.grantee FROM pg_attribute at, aclexplode(at.attacl) a
             WHERE at.attrelid = p_table AND at.attacl IS NOT NULL AND a.grantee <> 0
               AND a.grantee <> (SELECT relowner FROM pg_class WHERE oid = p_table)
         LOOP
-            EXECUTE format('REVOKE ALL (%I) ON %s FROM %I', g.attname, p_table, g.grantee::regrole::text);
+            EXECUTE format('REVOKE ALL (%I) ON %s FROM %I', g.attname, p_table, pg_get_userbyid(g.grantee));
         END LOOP;
         FOR g IN
             SELECT DISTINCT at.attname FROM pg_attribute at, aclexplode(at.attacl) a
@@ -603,6 +857,7 @@ CREATE OR REPLACE FUNCTION part11.regulated_after_write()
  SET "IntervalStyle" TO 'postgres'
  SET extra_float_digits TO '3'
  SET bytea_output TO 'hex'
+ SET standard_conforming_strings TO 'on'
 AS $function$
 DECLARE
     v_action text;
@@ -634,6 +889,7 @@ CREATE OR REPLACE FUNCTION part11.regulated_before_write()
  RETURNS trigger
  LANGUAGE plpgsql
  SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$
 DECLARE
     v_new_id text := to_jsonb(NEW) ->> 'id';
@@ -642,6 +898,25 @@ BEGIN
        OR NOT part11.is_safe_text(v_new_id) THEN
         RAISE EXCEPTION 'part11: a record ID must be 1 to 256 characters with no unsafe characters'
             USING ERRCODE = 'P1109';
+    END IF;
+    -- SQL NULL and the JSON literal null would be recorded identically, so a jsonb column may
+    -- hold SQL NULL but not the JSON literal null (CORE-AUD-001)
+    IF strpos(to_jsonb(NEW)::text, 'null') > 0 THEN
+        DECLARE
+            col record;
+            v_bad boolean;
+        BEGIN
+            FOR col IN SELECT a.attname FROM pg_attribute a
+                       WHERE a.attrelid = TG_RELID AND a.attnum > 0 AND NOT a.attisdropped
+                         AND a.atttypid = 'jsonb'::regtype LOOP
+                EXECUTE format('SELECT ($1).%I IS NOT NULL AND ($1).%I = ''null''::jsonb', col.attname, col.attname)
+                    INTO v_bad USING NEW;
+                IF v_bad THEN
+                    RAISE EXCEPTION 'part11: jsonb column % holds the JSON literal null; store SQL NULL instead', col.attname
+                        USING ERRCODE = 'P1111';
+                END IF;
+            END LOOP;
+        END;
     END IF;
     IF TG_OP = 'INSERT' THEN
         IF NEW.is_deleted THEN
@@ -665,6 +940,7 @@ $function$;
 CREATE OR REPLACE FUNCTION part11.regulated_reject_delete()
  RETURNS trigger
  LANGUAGE plpgsql
+ SET standard_conforming_strings TO 'on'
 AS $function$
 BEGIN
     RAISE EXCEPTION 'part11: hard deletion is not permitted on %; set is_deleted instead (%)',
@@ -676,10 +952,23 @@ $function$;
 CREATE OR REPLACE FUNCTION part11.reject_audit_change()
  RETURNS trigger
  LANGUAGE plpgsql
+ SET standard_conforming_strings TO 'on'
 AS $function$
 BEGIN
     RAISE EXCEPTION 'part11: the audit trail is append-only (% blocked)', TG_OP
         USING ERRCODE = 'P1103';
+END
+$function$;
+
+CREATE OR REPLACE FUNCTION part11.schema_migration_guard()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+AS $function$
+BEGIN
+    PERFORM part11.current_actor();   -- the migration runner attributes every migration
+    RETURN NEW;
 END
 $function$;
 
@@ -688,6 +977,7 @@ CREATE OR REPLACE FUNCTION part11.setting_int(p_key text)
  LANGUAGE sql
  STABLE
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$ SELECT value::integer FROM part11.setting WHERE key = p_key $function$;
 
 CREATE OR REPLACE FUNCTION part11.sign_record(p_table regclass, p_record_id text, p_expected_version integer, p_meaning text, p_signer_name text, p_signer_username text, p_auth_time timestamp with time zone, p_comment text DEFAULT NULL::text)
@@ -695,6 +985,7 @@ CREATE OR REPLACE FUNCTION part11.sign_record(p_table regclass, p_record_id text
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
  SET "TimeZone" TO 'UTC'
  SET "DateStyle" TO 'ISO, YMD'
  SET "IntervalStyle" TO 'postgres'
@@ -740,13 +1031,15 @@ BEGIN
         RAISE EXCEPTION 'part11: % is not a registered regulated table', p_table USING ERRCODE = 'P1204';
     END IF;
 
+    -- The audit-trail lock first, then the record: the same order as every audited writer
+    PERFORM part11.lock_chain();
     -- FOR UPDATE serializes every signer of this record: the checks below then see each
     -- other's committed signatures, closing the separation-of-duties race. The record is found
     -- through its primary key (a cast of the text ID) but must match the exact canonical text.
     SELECT format_type(a.atttypid, a.atttypmod) INTO v_idtype
     FROM pg_attribute a WHERE a.attrelid = v_oid AND a.attname = 'id';
     BEGIN
-        EXECUTE format('SELECT to_jsonb(t) FROM %s t WHERE t.id = CAST($1 AS %s) AND t.id::text = $1 FOR UPDATE',
+        EXECUTE format('SELECT to_jsonb(t) FROM ONLY %s t WHERE t.id = CAST($1 AS %s) AND t.id::text = $1 FOR UPDATE',
                        v_oid::regclass, v_idtype)
             INTO v_row USING p_record_id;
     EXCEPTION WHEN invalid_text_representation OR numeric_value_out_of_range OR string_data_right_truncation THEN
@@ -844,6 +1137,7 @@ CREATE OR REPLACE FUNCTION part11.signature_insert_guard()
  RETURNS trigger
  LANGUAGE plpgsql
  SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$
 BEGIN
     IF current_setting('part11.signing', true) IS DISTINCT FROM txid_current()::text THEN
@@ -854,11 +1148,79 @@ BEGIN
 END
 $function$;
 
+CREATE OR REPLACE FUNCTION part11.sql_without_comments_or_literals(p_sql text)
+ RETURNS text
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+AS $function$
+DECLARE
+    n      integer := char_length(p_sql);
+    i      integer := 1;
+    j      integer;
+    ch     text;
+    nxt    text;
+    tag    text;
+    depth  integer;
+    out    text := '';
+BEGIN
+    WHILE i <= n LOOP
+        ch := substr(p_sql, i, 1);
+        nxt := substr(p_sql, i + 1, 1);
+        IF ch = '-' AND nxt = '-' THEN                       -- line comment
+            j := strpos(substr(p_sql, i), E'\n');
+            i := CASE WHEN j = 0 THEN n + 1 ELSE i + j END;
+            out := out || ' ';
+        ELSIF ch = '/' AND nxt = '*' THEN                    -- block comment (nests)
+            depth := 1;
+            i := i + 2;
+            WHILE i <= n AND depth > 0 LOOP
+                IF substr(p_sql, i, 2) = '/*' THEN depth := depth + 1; i := i + 2;
+                ELSIF substr(p_sql, i, 2) = '*/' THEN depth := depth - 1; i := i + 2;
+                ELSE i := i + 1; END IF;
+            END LOOP;
+            out := out || ' ';
+        ELSIF ch = '''' OR (lower(ch) = 'e' AND nxt = '''' AND (i = 1 OR substr(p_sql, i - 1, 1) !~ '[A-Za-z0-9_]')) THEN
+            -- string literal ('' escapes; backslash escapes in E'...')
+            IF ch <> '''' THEN i := i + 1; END IF;
+            i := i + 1;
+            WHILE i <= n LOOP
+                IF substr(p_sql, i, 1) = '\' AND lower(ch) = 'e' THEN i := i + 2;
+                ELSIF substr(p_sql, i, 2) = '''''' THEN i := i + 2;
+                ELSIF substr(p_sql, i, 1) = '''' THEN i := i + 1; EXIT;
+                ELSE i := i + 1; END IF;
+            END LOOP;
+            out := out || ' ';
+        ELSIF ch = '"' THEN                                   -- quoted identifier
+            i := i + 1;
+            WHILE i <= n LOOP
+                IF substr(p_sql, i, 2) = '""' THEN i := i + 2;
+                ELSIF substr(p_sql, i, 1) = '"' THEN i := i + 1; EXIT;
+                ELSE i := i + 1; END IF;
+            END LOOP;
+            out := out || ' ';
+        ELSIF ch = '$' AND substr(p_sql, i) ~ '^\$([A-Za-z_][A-Za-z0-9_]*)?\$'
+              AND (i = 1 OR substr(p_sql, i - 1, 1) !~ '[A-Za-z0-9_]') THEN
+            tag := substring(substr(p_sql, i) FROM '^(\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$)');
+            j := strpos(substr(p_sql, i + char_length(tag)), tag);
+            i := CASE WHEN j = 0 THEN n + 1 ELSE i + char_length(tag) + j - 1 + char_length(tag) END;
+            out := out || ' ';
+        ELSE
+            out := out || ch;
+            i := i + 1;
+        END IF;
+    END LOOP;
+    RETURN out;
+END
+$function$;
+
 CREATE OR REPLACE FUNCTION part11.table_problems(p_oid oid)
  RETURNS SETOF text
  LANGUAGE plpgsql
  STABLE
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
  SET "TimeZone" TO 'UTC'
  SET "DateStyle" TO 'ISO, YMD'
  SET "IntervalStyle" TO 'postgres'
@@ -869,15 +1231,37 @@ DECLARE
     c        record;
     r        record;
     v_list   text;
-    -- Types whose stored value is exactly what to_jsonb records, rendered the same in every
-    -- session: no arrays (lower bounds are lost), json (duplicate keys are lost), floats,
-    -- money, domains, enums or other user-defined types.
     v_types  oid[] := ARRAY['bool'::regtype, 'int2'::regtype, 'int4'::regtype, 'int8'::regtype,
                             'numeric'::regtype, 'text'::regtype, 'varchar'::regtype,
                             'date'::regtype, 'timestamp'::regtype, 'timestamptz'::regtype,
                             'uuid'::regtype, 'jsonb'::regtype]::oid[];
-    -- Volatile built-ins allowed in defaults: they generate values, they do not run code
-    v_volatile_ok text[] := ARRAY['nextval', 'gen_random_uuid', 'random', 'clock_timestamp', 'timeofday'];
+    -- Types an expression may use: the column types and a few more that carry no code
+    v_expr_types oid[] := ARRAY['bool'::regtype, 'int2'::regtype, 'int4'::regtype, 'int8'::regtype,
+                                'numeric'::regtype, 'float4'::regtype, 'float8'::regtype,
+                                'text'::regtype, 'varchar'::regtype, 'bpchar'::regtype, '"char"'::regtype,
+                                'name'::regtype, 'date'::regtype, 'timestamp'::regtype,
+                                'timestamptz'::regtype, 'interval'::regtype, 'uuid'::regtype,
+                                'jsonb'::regtype, 'jsonpath'::regtype]::oid[];
+    -- Functions an expression may call by name (casts are functions named after their type)
+    v_functions text[] := ARRAY[
+        'bool', 'int2', 'int4', 'int8', 'numeric', 'float4', 'float8', 'text', 'varchar', 'bpchar',
+        'date', 'timestamp', 'timestamptz', 'interval',
+        'length', 'char_length', 'character_length', 'octet_length', 'lower', 'upper', 'initcap',
+        'btrim', 'ltrim', 'rtrim', 'substr', 'substring', 'left', 'right', 'strpos', 'replace',
+        'lpad', 'rpad', 'starts_with', 'split_part', 'md5', 'regexp_replace', 'regexp_like',
+        'regexp_count', 'translate', 'ascii', 'chr', 'repeat', 'reverse', 'textcat',
+        'abs', 'round', 'trunc', 'ceil', 'ceiling', 'floor', 'mod', 'div', 'power', 'pow', 'sqrt',
+        'sign', 'scale', 'trim_scale', 'num_nonnulls', 'num_nulls', 'width_bucket',
+        'date_trunc', 'date_part', 'extract', 'make_date', 'make_timestamp', 'make_interval',
+        'isfinite', 'justify_days', 'justify_hours', 'justify_interval', 'date_bin', 'timezone', 'age',
+        'array_length', 'cardinality',
+        'jsonb_typeof', 'jsonb_array_length', 'jsonb_extract_path', 'jsonb_extract_path_text',
+        'jsonb_strip_nulls', 'jsonb_path_exists', 'jsonb_path_match',
+        -- value generators (the only functions that need not be immutable)
+        'now', 'statement_timestamp', 'transaction_timestamp', 'clock_timestamp', 'nextval',
+        'gen_random_uuid', 'random', 'timeofday'];
+    v_generators text[] := ARRAY['now', 'statement_timestamp', 'transaction_timestamp',
+                                 'clock_timestamp', 'nextval', 'gen_random_uuid', 'random', 'timeofday'];
 BEGIN
     SELECT cl.relkind, cl.relpersistence, cl.relnamespace, cl.relam, cl.relrowsecurity,
            cl.relforcerowsecurity
@@ -902,8 +1286,12 @@ BEGIN
     IF EXISTS (SELECT 1 FROM pg_inherits WHERE inhrelid = p_oid OR inhparent = p_oid) THEN
         RETURN NEXT 'takes part in table inheritance or partitioning';
     END IF;
+    IF EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = p_oid
+               AND d.deptype = 'e') THEN
+        RETURN NEXT 'is a member of an extension';
+    END IF;
+    RETURN QUERY SELECT part11.catalog_flag_problems(p_oid);
 
-    -- Required columns, with the right types and NOT NULL
     SELECT string_agg(req.col || ' ' || req.spec, ', ') INTO v_list
     FROM (VALUES ('id', 'NOT NULL'), ('version', 'integer NOT NULL'),
                  ('is_deleted', 'boolean NOT NULL')) AS req(col, spec)
@@ -916,8 +1304,6 @@ BEGIN
     IF v_list IS NOT NULL THEN
         RETURN NEXT format('is missing or has invalid required column(s): %s', v_list);
     END IF;
-
-    -- id has one canonical text form and deterministic comparison, and is the primary key
     IF NOT EXISTS (
         SELECT 1 FROM pg_attribute a
         LEFT JOIN pg_collation co ON co.oid = a.attcollation
@@ -936,7 +1322,6 @@ BEGIN
         RETURN NEXT 'must have id as its single-column primary key';
     END IF;
 
-    -- Column types and collations
     FOR r IN
         SELECT a.attname, a.atttypid, a.attcollation FROM pg_attribute a
         WHERE a.attrelid = p_oid AND a.attnum > 0 AND NOT a.attisdropped
@@ -951,7 +1336,6 @@ BEGIN
         END IF;
     END LOOP;
 
-    -- Only the core's own triggers, and no rewrite rules
     FOR r IN
         SELECT g.tgname, g.tgfoid FROM pg_trigger g
         WHERE g.tgrelid = p_oid AND NOT g.tgisinternal
@@ -968,14 +1352,13 @@ BEGIN
         RETURN NEXT format('has rewrite rule %I', r.rulename);
     END LOOP;
 
-    -- Indexes: valid, built-in access methods, operator classes and collations
     FOR r IN
-        SELECT i.indexrelid::regclass::text AS idx, i.indisvalid, i.indisready, ic.relam,
+        SELECT i.indexrelid::regclass::text AS idx, i.indisvalid, i.indisready, i.indislive, ic.relam,
                i.indclass::oid[] AS opclasses, i.indcollation::oid[] AS collations
         FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
         WHERE i.indrelid = p_oid
     LOOP
-        IF NOT (r.indisvalid AND r.indisready) THEN
+        IF NOT (r.indisvalid AND r.indisready AND r.indislive) THEN
             RETURN NEXT format('index %s is not valid', r.idx);
         END IF;
         IF r.relam >= 16384
@@ -985,15 +1368,17 @@ BEGIN
         END IF;
     END LOOP;
     IF EXISTS (SELECT 1 FROM pg_constraint k, unnest(k.conexclop) o
-               WHERE k.conrelid = p_oid AND o >= 16384) THEN
-        RETURN NEXT 'an exclusion constraint uses an operator that is not built in';
+               JOIN pg_operator op ON op.oid = o JOIN pg_proc f ON f.oid = op.oprcode
+               WHERE k.conrelid = p_oid AND (o >= 16384 OR f.provolatile <> 'i')) THEN
+        RETURN NEXT 'an exclusion constraint uses an operator that is not built in and immutable';
+    END IF;
+    IF EXISTS (SELECT 1 FROM pg_statistic_ext s WHERE s.stxrelid = p_oid AND s.stxexprs IS NOT NULL) THEN
+        RETURN NEXT 'has a statistics object on expressions (statistics may cover plain columns only)';
     END IF;
 
-    -- Expressions (CHECK constraints, defaults, generated columns, index expressions and
-    -- predicates, policies, trigger conditions) may use only built-in functions, operators,
-    -- types and collations. The parsed expression trees are read directly, because
-    -- PostgreSQL records no dependency on built-in objects, and a built-in can itself run
-    -- arbitrary SQL (query_to_xml) or change the session (set_config).
+    -- Expressions, read from their parsed trees (PostgreSQL records no dependency on built-in
+    -- objects): CHECK constraints, defaults, generated columns, index expressions and
+    -- predicates, policies and trigger conditions
     FOR r IN
         WITH trees AS (
             SELECT k.conbin::text AS t FROM pg_constraint k WHERE k.conrelid = p_oid AND k.conbin IS NOT NULL
@@ -1004,36 +1389,65 @@ BEGIN
             UNION ALL SELECT p.polwithcheck::text FROM pg_policy p WHERE p.polrelid = p_oid AND p.polwithcheck IS NOT NULL
             UNION ALL SELECT g.tgqual::text FROM pg_trigger g WHERE g.tgrelid = p_oid AND g.tgqual IS NOT NULL
         ), refs AS (
-            SELECT 'function' AS kind, m[1]::oid AS ref FROM trees,
-                   regexp_matches(trees.t, ':(?:funcid|opfuncid|aggfnoid|winfnoid) (\d+)', 'g') m
+            SELECT 'function' AS kind, m[1]::oid AS ref, NULL::text AS key FROM trees,
+                   regexp_matches(trees.t, ':funcid (\d+)', 'g') m
             UNION
-            SELECT 'operator', m[1]::oid FROM trees, regexp_matches(trees.t, ':opno (\d+)', 'g') m
+            SELECT 'aggregate', m[1]::oid, NULL FROM trees, regexp_matches(trees.t, ':(?:aggfnoid|winfnoid) (\d+)', 'g') m
             UNION
-            SELECT 'type', m[1]::oid FROM trees, regexp_matches(trees.t, ':[a-z_]*(?:type|typeid) (\d+)', 'g') m
+            SELECT 'operator', m[1]::oid, NULL FROM trees, regexp_matches(trees.t, ':opno (\d+)', 'g') m
             UNION
-            SELECT 'collation', m[1]::oid FROM trees, regexp_matches(trees.t, ':[a-zA-Z_]*coll(?:id|Oid) (\d+)', 'g') m
+            SELECT 'operator function', m[1]::oid, NULL FROM trees, regexp_matches(trees.t, ':opfuncid (\d+)', 'g') m
+            UNION
+            SELECT 'type', m[2]::oid, m[1] FROM trees, regexp_matches(trees.t, ':([a-z_]*(?:type|typeid)) (\d+)', 'g') m
+            UNION
+            SELECT 'collation', m[1]::oid, NULL FROM trees, regexp_matches(trees.t, ':[a-zA-Z_]*coll(?:id|Oid) (\d+)', 'g') m
+            UNION
+            SELECT 'node', NULL, m[1] FROM trees, regexp_matches(trees.t, '\{(ROWCOMPAREEXPR|XMLEXPR|SUBLINK|SUBPLAN|NEXTVALUEEXPR|COERCETODOMAIN) ', 'g') m
+            UNION
+            -- A text conversion (CoerceViaIO) in an expression that involves dates, times,
+            -- intervals or floating-point values depends on DateStyle, TimeZone or
+            -- extra_float_digits, so the result could differ between sessions
+            SELECT 'node', NULL, 'session-dependent text conversion of a date, time, interval or floating-point value'
+            FROM trees
+            WHERE trees.t ~ ':resulttype \d+ :resultcollid \d+ :coerceformat'
+              AND trees.t ~ ':[a-z_]*(type|typeid) (1082|1083|1114|1184|1186|1266|700|701) '
         )
-        SELECT refs.kind, refs.ref, p.proname, p.provolatile
-        FROM refs LEFT JOIN pg_proc p ON refs.kind = 'function' AND p.oid = refs.ref
-        WHERE refs.ref <> 0
+        SELECT refs.kind, refs.ref, refs.key, p.proname, p.provolatile, p.pronamespace,
+               op.oprcode::oid AS oprcode, fo.provolatile AS opvolatile,
+               t.typelem, t.typarray
+        FROM refs
+        LEFT JOIN pg_proc p ON refs.kind IN ('function', 'operator function') AND p.oid = refs.ref
+        LEFT JOIN pg_operator op ON refs.kind = 'operator' AND op.oid = refs.ref
+        LEFT JOIN pg_proc fo ON fo.oid = op.oprcode
+        LEFT JOIN pg_type t ON refs.kind = 'type' AND t.oid = refs.ref
+        WHERE refs.ref IS DISTINCT FROM 0
         ORDER BY 1, 2
     LOOP
-        IF r.ref >= 16384 THEN
+        IF r.kind = 'node' THEN
+            RETURN NEXT format('an expression uses a construct that is not allowed (%s)', lower(r.key));
+        ELSIF r.kind = 'aggregate' THEN
+            RETURN NEXT 'an expression uses an aggregate or window function';
+        ELSIF r.ref >= 16384 THEN
             RETURN NEXT format('an expression uses a %s that is not built in (%s)', r.kind,
-                CASE r.kind WHEN 'function' THEN r.ref::regprocedure::text
-                            WHEN 'operator' THEN r.ref::regoperator::text
-                            WHEN 'type' THEN r.ref::regtype::text
-                            ELSE r.ref::text END);
-        ELSIF r.kind = 'function' AND (r.proname ~ '_to_xml' OR r.proname IN ('ts_stat', 'ts_rewrite')) THEN
-            RETURN NEXT format('an expression uses %s, which can run arbitrary SQL', r.proname);
-        ELSIF r.kind = 'function' AND r.provolatile = 'v' AND NOT r.proname = ANY (v_volatile_ok) THEN
-            RETURN NEXT format('an expression uses the volatile function %s; only %s are allowed',
-                               r.proname, array_to_string(v_volatile_ok, ', '));
+                CASE WHEN r.kind IN ('function', 'operator function') THEN r.ref::regprocedure::text
+                     WHEN r.kind = 'operator' THEN r.ref::regoperator::text
+                     WHEN r.kind = 'type' THEN r.ref::regtype::text
+                     ELSE r.ref::text END);
+        ELSIF r.kind = 'function' AND NOT (r.proname = ANY (v_functions)) THEN
+            RETURN NEXT format('an expression uses the function %s, which is not on the allowlist for regulated tables', r.proname);
+        ELSIF r.kind IN ('function', 'operator function') AND r.provolatile <> 'i'
+              AND NOT (r.kind = 'function' AND r.proname = ANY (v_generators)) THEN
+            RETURN NEXT format('an expression uses %s, which is not immutable, so its result could differ between sessions', r.proname);
+        ELSIF r.kind = 'operator' AND (r.oprcode >= 16384 OR r.opvolatile IS DISTINCT FROM 'i') THEN
+            RETURN NEXT format('an expression uses the operator %s, which is not built in and immutable', r.ref::regoperator);
+        ELSIF r.kind = 'type' AND NOT (r.ref = ANY (v_expr_types))
+              AND NOT (r.typelem = ANY (v_expr_types))
+              AND NOT (r.key = 'consttype' AND r.ref = 'regclass'::regtype) THEN
+            RETURN NEXT format('an expression uses the type %s, which is not on the allowlist for regulated tables', r.ref::regtype);
         END IF;
     END LOOP;
 
-    -- No recorded dependency of the table or its parts on code that is not built in, other
-    -- than the core's own trigger functions
+    -- No recorded dependency on code that is not built in, other than the core's triggers
     FOR r IN
         SELECT DISTINCT pg_describe_object(dep.refclassid, dep.refobjid, 0) AS obj
         FROM pg_depend dep
@@ -1049,6 +1463,7 @@ BEGIN
                OR (dep.classid = 'pg_attrdef'::regclass AND dep.objid IN (SELECT d.oid FROM pg_attrdef d WHERE d.adrelid = p_oid))
                OR (dep.classid = 'pg_policy'::regclass AND dep.objid IN (SELECT p.oid FROM pg_policy p WHERE p.polrelid = p_oid))
                OR (dep.classid = 'pg_rewrite'::regclass AND dep.objid IN (SELECT w.oid FROM pg_rewrite w WHERE w.ev_class = p_oid))
+               OR (dep.classid = 'pg_statistic_ext'::regclass AND dep.objid IN (SELECT s.oid FROM pg_statistic_ext s WHERE s.stxrelid = p_oid))
                OR (dep.classid = 'pg_trigger'::regclass AND dep.objid IN (SELECT g.oid FROM pg_trigger g WHERE g.tgrelid = p_oid)
                    AND NOT (dep.refclassid = 'pg_proc'::regclass
                             AND dep.refobjid IN (SELECT pp.oid FROM pg_proc pp WHERE pp.pronamespace = 'part11'::regnamespace))))
@@ -1069,6 +1484,7 @@ CREATE OR REPLACE FUNCTION part11.table_structure(p_oid oid)
  SET "IntervalStyle" TO 'postgres'
  SET extra_float_digits TO '3'
  SET bytea_output TO 'hex'
+ SET standard_conforming_strings TO 'on'
 AS $function$
     SELECT jsonb_build_object(
         'owner', pg_get_userbyid(c.relowner),
@@ -1145,6 +1561,7 @@ CREATE OR REPLACE FUNCTION part11.verify_audit_chain()
  LANGUAGE plpgsql
  STABLE SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$
 DECLARE
     r      part11.audit_log%ROWTYPE;
@@ -1188,6 +1605,25 @@ CREATE OR REPLACE FUNCTION part11.verify_controls()
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+AS $function$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN SELECT rt.table_oid FROM part11.regulated_table rt ORDER BY rt.table_name LOOP
+        RETURN QUERY SELECT * FROM part11.verify_controls_table(r.table_oid);
+    END LOOP;
+    -- Last, so a change made while the tables were being checked is reported by this run
+    RETURN QUERY SELECT * FROM part11.verify_controls_global();
+END
+$function$;
+
+CREATE OR REPLACE FUNCTION part11.verify_controls_global()
+ RETURNS TABLE(object_name text, problem text)
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
  SET "TimeZone" TO 'UTC'
  SET "DateStyle" TO 'ISO, YMD'
  SET "IntervalStyle" TO 'postgres'
@@ -1208,8 +1644,25 @@ DECLARE
         'part11.sign_record(regclass, text, integer, text, text, text, timestamptz, text)'::regprocedure,
         'part11.record_signatures(regclass, text)'::regprocedure,
         'part11.verify_controls()'::regprocedure,
+        'part11.verify_controls_global()'::regprocedure,
+        'part11.verify_controls_table(oid)'::regprocedure,
         'part11.verify_records()'::regprocedure,
-        'part11.is_safe_text(text, boolean)'::regprocedure]::oid[];
+        'part11.verify_records_table(oid)'::regprocedure,
+        'part11.verify_signatures()'::regprocedure,
+        'part11.is_safe_text(text, boolean)'::regprocedure,
+        'part11.lock_chain()'::regprocedure]::oid[];
+    -- The read-only verification role: verification only
+    v_verify oid := to_regrole('part11_verify');
+    v_verify_functions oid[] := ARRAY[
+        'part11.verify_audit_chain()'::regprocedure,
+        'part11.audit_chain_head()'::regprocedure,
+        'part11.verify_controls()'::regprocedure,
+        'part11.verify_controls_global()'::regprocedure,
+        'part11.verify_controls_table(oid)'::regprocedure,
+        'part11.verify_records()'::regprocedure,
+        'part11.verify_records_table(oid)'::regprocedure,
+        'part11.verify_signatures()'::regprocedure]::oid[];
+    v_baseline text;
 BEGIN
     IF current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'part11: verification must run in READ COMMITTED (for example in autocommit mode), so approved changes committed during verification are not misreported'
@@ -1240,7 +1693,10 @@ BEGIN
                 ('regulated_table', 'regulated_table_no_change'),
                 ('regulated_table', 'regulated_table_no_truncate'),
                 ('schema_migration', 'schema_migration_no_change'),
-                ('schema_migration', 'schema_migration_no_truncate')
+                ('schema_migration', 'schema_migration_no_truncate'),
+                ('schema_migration', 'schema_migration_insert_guard'),
+                ('chain_state', 'chain_state_guard'),
+                ('chain_state', 'chain_state_no_truncate')
             ) AS x(rel, tg)
             JOIN pg_class c ON c.relname = x.rel
             JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = 'part11'
@@ -1369,6 +1825,7 @@ BEGIN
         CROSS JOIN LATERAL aclexplode(coalesce(p.proacl, acldefault('f', p.proowner))) a
         WHERE p.pronamespace = 'part11'::regnamespace AND a.grantee <> p.proowner
           AND NOT (a.grantee = v_app AND p.oid = ANY (v_app_functions))
+          AND NOT (a.grantee = v_verify AND p.oid = ANY (v_verify_functions))
     LOOP
         object_name := r.fn;
         problem := CASE WHEN r.grantee = 'PUBLIC' THEN 'core function is executable by PUBLIC'
@@ -1460,7 +1917,9 @@ BEGIN
         WHERE c.relnamespace = 'part11'::regnamespace AND NOT g.tgisinternal
           AND g.tgfoid NOT IN ('part11.reject_audit_change()'::regprocedure,
                                'part11.config_after_change()'::regprocedure,
-                               'part11.signature_insert_guard()'::regprocedure)
+                               'part11.signature_insert_guard()'::regprocedure,
+                               'part11.chain_state_guard()'::regprocedure,
+                               'part11.schema_migration_guard()'::regprocedure)
     LOOP
         object_name := r.tbl_name;
         problem := format('core trigger %s calls unexpected function %s', r.tgname, r.fn);
@@ -1536,31 +1995,6 @@ BEGIN
         END IF;
     END LOOP;
 
-    -- Each regulated table, locked against change and read with a fresh snapshot: it meets
-    -- the regulated-table rules, and its structure matches its newest chained structure,
-    -- which catches structural changes made outside change control however they were made
-    FOR r IN
-        SELECT rt.table_name AS tbl_name, rt.table_oid FROM part11.regulated_table rt
-        WHERE EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = rt.table_oid)
-        ORDER BY rt.table_name
-    LOOP
-        BEGIN
-            EXECUTE format('LOCK TABLE %s IN ACCESS SHARE MODE', r.table_oid::regclass);
-        EXCEPTION WHEN undefined_table THEN
-            CONTINUE;   -- dropped meanwhile: reported on the next run
-        END;
-        FOR v_text IN SELECT p FROM part11.table_problems(r.table_oid) AS p LOOP
-            object_name := r.tbl_name;
-            problem := 'breaks the regulated-table rules: ' || v_text;
-            RETURN NEXT;
-        END LOOP;
-        IF part11.audited_structure(r.tbl_name) IS DISTINCT FROM part11.table_structure(r.table_oid) THEN
-            object_name := r.tbl_name;
-            problem := 'table structure differs from its last audited state (change made outside change control)';
-            RETURN NEXT;
-        END IF;
-    END LOOP;
-
     -- Configuration matches its newest audited state, compared as text (CORE-AUD-008)
     FOR r IN
         WITH live AS (
@@ -1587,10 +2021,87 @@ BEGIN
         RETURN NEXT;
     END LOOP;
 
+    -- Cached catalog flags on core tables match the catalog (a cleared relhastriggers flag
+    -- would silently stop the append-only triggers)
+    FOR r IN SELECT 'part11.' || c.relname AS obj, c.oid FROM pg_class c
+             WHERE c.relnamespace = 'part11'::regnamespace AND c.relkind = 'r' LOOP
+        FOR v_text IN SELECT p FROM part11.catalog_flag_problems(r.oid) AS p LOOP
+            object_name := r.obj;
+            problem := v_text;
+            RETURN NEXT;
+        END LOOP;
+    END LOOP;
+
+    -- Built-in functions, operators, casts and types match their audited baseline
+    SELECT a.new_data ->> 'fingerprint' INTO v_baseline FROM part11.audit_log a
+    WHERE a.action = 'CONFIG' AND a.table_name = 'part11.builtins' AND a.record_id = 'fingerprint'
+    ORDER BY a.id DESC LIMIT 1;
+    IF v_baseline IS DISTINCT FROM part11.builtin_fingerprint() THEN
+        object_name := 'pg_catalog';
+        problem := 'built-in functions, operators, casts or types differ from their audited baseline';
+        RETURN NEXT;
+    END IF;
+
+    -- Every core function pins standard_conforming_strings, so session settings cannot change
+    -- how its string literals are read
+    FOR r IN SELECT p.oid::regprocedure::text AS fn FROM pg_proc p
+             WHERE p.pronamespace = 'part11'::regnamespace
+               AND NOT ('standard_conforming_strings=on' = ANY (coalesce(p.proconfig, '{}'))) LOOP
+        object_name := r.fn;
+        problem := 'core function does not pin standard_conforming_strings';
+        RETURN NEXT;
+    END LOOP;
+
     -- The chain state row exists
     IF (SELECT count(*) FROM part11.chain_state) <> 1 THEN
         object_name := 'part11.chain_state';
         problem := 'chain state row is missing (audited writes are blocked)';
+        RETURN NEXT;
+    END IF;
+END
+$function$;
+
+CREATE OR REPLACE FUNCTION part11.verify_controls_table(p_oid oid)
+ RETURNS TABLE(object_name text, problem text)
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+ SET "TimeZone" TO 'UTC'
+ SET "DateStyle" TO 'ISO, YMD'
+ SET "IntervalStyle" TO 'postgres'
+ SET extra_float_digits TO '3'
+ SET bytea_output TO 'hex'
+AS $function$
+DECLARE
+    v_name  text;
+    v_qname text;
+    v_text  text;
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'part11: verification must run in READ COMMITTED (for example in autocommit mode), so approved changes committed during verification are not misreported'
+            USING ERRCODE = 'P1401';
+    END IF;
+    SELECT rt.table_name, format('%I.%I', n.nspname, c.relname) INTO v_name, v_qname
+    FROM part11.regulated_table rt JOIN pg_class c ON c.oid = rt.table_oid
+    JOIN pg_namespace n ON n.oid = c.relnamespace WHERE rt.table_oid = p_oid;
+    IF v_qname IS NULL THEN
+        RETURN;   -- not registered, or no longer exists (reported by verify_controls_global)
+    END IF;
+    BEGIN
+        EXECUTE format('LOCK TABLE %s IN ACCESS SHARE MODE', v_qname);
+    EXCEPTION WHEN undefined_table OR invalid_schema_name THEN
+        RETURN;
+    END;
+    -- Fresh statements after the lock: a change committed while this waited is seen whole
+    FOR v_text IN SELECT p FROM part11.table_problems(p_oid) AS p LOOP
+        object_name := v_name;
+        problem := 'breaks the regulated-table rules: ' || v_text;
+        RETURN NEXT;
+    END LOOP;
+    IF part11.audited_structure(v_name) IS DISTINCT FROM part11.table_structure(p_oid) THEN
+        object_name := v_name;
+        problem := 'table structure differs from its last audited state (change made outside change control)';
         RETURN NEXT;
     END IF;
 END
@@ -1601,50 +2112,87 @@ CREATE OR REPLACE FUNCTION part11.verify_records()
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+AS $function$
+DECLARE
+    r record;
+BEGIN
+    FOR r IN SELECT rt.table_oid FROM part11.regulated_table rt ORDER BY rt.table_name LOOP
+        RETURN QUERY SELECT * FROM part11.verify_records_table(r.table_oid);
+    END LOOP;
+    RETURN QUERY SELECT * FROM part11.verify_signatures();
+END
+$function$;
+
+CREATE OR REPLACE FUNCTION part11.verify_records_table(p_oid oid)
+ RETURNS TABLE(table_name text, record_id text, problem text)
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
  SET "TimeZone" TO 'UTC'
  SET "DateStyle" TO 'ISO, YMD'
  SET "IntervalStyle" TO 'postgres'
  SET extra_float_digits TO '3'
  SET bytea_output TO 'hex'
 AS $function$
-#variable_conflict use_column
 DECLARE
-    r record;
+    v_name  text;
+    v_qname text;
 BEGIN
     IF current_setting('transaction_isolation') <> 'read committed' THEN
         RAISE EXCEPTION 'part11: verification must run in READ COMMITTED (for example in autocommit mode), so approved changes committed during verification are not misreported'
             USING ERRCODE = 'P1401';
     END IF;
-    FOR r IN
-        SELECT rt.table_oid, rt.table_name AS tname
-        FROM part11.regulated_table rt JOIN pg_class c ON c.oid = rt.table_oid
-        ORDER BY rt.table_name
-    LOOP
-        BEGIN
-            EXECUTE format('LOCK TABLE %s IN ACCESS SHARE MODE', r.table_oid::regclass);
-        EXCEPTION WHEN undefined_table THEN
-            CONTINUE;   -- dropped meanwhile: reported by verify_controls
-        END;
-        -- no ONLY: rows of any inheriting table are included, and have no audit entry
-        RETURN QUERY EXECUTE format($q$
-            WITH latest AS (
-                SELECT DISTINCT ON (a.record_id) a.record_id, a.new_data
-                FROM part11.audit_log a
-                WHERE a.table_name = $1 AND a.action IN ('INSERT', 'UPDATE', 'SOFT_DELETE', 'SCHEMA')
-                ORDER BY a.record_id, a.id DESC
-            ), live AS (
-                SELECT to_jsonb(t) ->> 'id' AS record_id, to_jsonb(t) AS data FROM %s t
-            )
-            SELECT $1::text, coalesce(live.record_id, latest.record_id),
-                   CASE WHEN live.record_id IS NULL THEN 'audited record is missing from the table'
-                        WHEN latest.record_id IS NULL THEN 'record has no audit entry'
-                        ELSE 'record differs from its last audited state' END
-            FROM live FULL JOIN latest ON latest.record_id = live.record_id
-            WHERE live.record_id IS NULL OR latest.record_id IS NULL
-               OR live.data::text <> latest.new_data::text
-        $q$, r.table_oid::regclass) USING r.tname;
-    END LOOP;
+    SELECT rt.table_name, format('%I.%I', n.nspname, c.relname) INTO v_name, v_qname
+    FROM part11.regulated_table rt JOIN pg_class c ON c.oid = rt.table_oid
+    JOIN pg_namespace n ON n.oid = c.relnamespace WHERE rt.table_oid = p_oid;
+    IF v_qname IS NULL THEN
+        RETURN;
+    END IF;
+    BEGIN
+        EXECUTE format('LOCK TABLE %s IN ACCESS SHARE MODE', v_qname);
+    EXCEPTION WHEN undefined_table OR invalid_schema_name THEN
+        RETURN;
+    END;
+    -- no ONLY: rows of any inheriting table are included, and have no audit entry
+    RETURN QUERY EXECUTE format($q$
+        WITH latest AS (
+            SELECT DISTINCT ON (a.record_id) a.record_id, a.new_data
+            FROM part11.audit_log a
+            WHERE a.table_name = $1 AND a.action IN ('INSERT', 'UPDATE', 'SOFT_DELETE', 'SCHEMA')
+            ORDER BY a.record_id, a.id DESC
+        ), live AS (
+            SELECT to_jsonb(t) ->> 'id' AS record_id, to_jsonb(t) AS data FROM %s t
+        )
+        SELECT $1::text, coalesce(live.record_id, latest.record_id),
+               CASE WHEN live.record_id IS NULL THEN 'audited record is missing from the table'
+                    WHEN latest.record_id IS NULL THEN 'record has no audit entry'
+                    ELSE 'record differs from its last audited state' END
+        FROM live FULL JOIN latest ON latest.record_id = live.record_id
+        WHERE live.record_id IS NULL OR latest.record_id IS NULL
+           OR live.data::text <> latest.new_data::text
+    $q$, v_qname) USING v_name;
+END
+$function$;
 
+CREATE OR REPLACE FUNCTION part11.verify_signatures()
+ RETURNS TABLE(table_name text, record_id text, problem text)
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
+ SET "TimeZone" TO 'UTC'
+ SET "DateStyle" TO 'ISO, YMD'
+ SET "IntervalStyle" TO 'postgres'
+ SET extra_float_digits TO '3'
+ SET bytea_output TO 'hex'
+AS $function$
+BEGIN
+    IF current_setting('transaction_isolation') <> 'read committed' THEN
+        RAISE EXCEPTION 'part11: verification must run in READ COMMITTED (for example in autocommit mode), so approved changes committed during verification are not misreported'
+            USING ERRCODE = 'P1401';
+    END IF;
     RETURN QUERY
         SELECT a.table_name, a.record_id, 'signature in the audit trail is missing from the signature table'::text
         FROM part11.audit_log a
@@ -1663,6 +2211,7 @@ CREATE OR REPLACE FUNCTION part11.write_audit(p_table_name text, p_record_id tex
  LANGUAGE plpgsql
  SECURITY DEFINER
  SET search_path TO 'pg_catalog', 'part11', 'pg_temp'
+ SET standard_conforming_strings TO 'on'
 AS $function$
 DECLARE
     v_actor  text := part11.current_actor();                           -- CORE-AUD-002
@@ -1693,7 +2242,9 @@ BEGIN
     -- version's location is kept for the rest of the transaction and read directly; if it is
     -- missing, malformed or no longer the visible version, the row is found by its key.
     v_hint := current_setting('part11.chain_tid', true);
-    IF v_hint ~ '^\(\d+,\d+\)$' THEN
+    IF v_hint ~ '^\(\d{1,10},\d{1,5}\)$'
+       AND split_part(btrim(v_hint, '()'), ',', 1)::bigint <= 4294967295
+       AND split_part(btrim(v_hint, '()'), ',', 2)::integer <= 65535 THEN
         SELECT ctid, last_id + 1, last_hash INTO v_tid, v_id, v_prev
         FROM part11.chain_state WHERE ctid = v_hint::tid AND singleton FOR UPDATE;
     END IF;
@@ -1716,8 +2267,10 @@ BEGIN
         v_id, v_at, v_actor, v_reason, p_table_name, p_record_id, p_action, p_record_version,
         v_old, p_new_data, v_prev, v_hash
     );
+    PERFORM set_config('part11.chain_writing', txid_current()::text, true);
     UPDATE part11.chain_state SET last_id = v_id, last_hash = v_hash
     WHERE ctid = v_tid AND singleton RETURNING ctid INTO v_tid;
+    PERFORM set_config('part11.chain_writing', '', true);
     IF v_tid IS NULL THEN
         RAISE EXCEPTION 'part11: chain state could not be advanced' USING ERRCODE = 'P1108';
     END IF;
@@ -1730,8 +2283,11 @@ $function$;
 -- event trigger part11_ddl_start_control: ddl_command_start part11.ddl_start_control() A
 -- trigger audit_log.audit_log_no_truncate: CREATE TRIGGER audit_log_no_truncate BEFORE TRUNCATE ON part11.audit_log FOR EACH STATEMENT EXECUTE FUNCTION part11.reject_audit_change() enabled=A
 -- trigger audit_log.audit_log_no_update_delete: CREATE TRIGGER audit_log_no_update_delete BEFORE DELETE OR UPDATE ON part11.audit_log FOR EACH ROW EXECUTE FUNCTION part11.reject_audit_change() enabled=A
+-- trigger chain_state.chain_state_guard: CREATE TRIGGER chain_state_guard BEFORE INSERT OR DELETE OR UPDATE ON part11.chain_state FOR EACH ROW EXECUTE FUNCTION part11.chain_state_guard() enabled=A
+-- trigger chain_state.chain_state_no_truncate: CREATE TRIGGER chain_state_no_truncate BEFORE TRUNCATE ON part11.chain_state FOR EACH STATEMENT EXECUTE FUNCTION part11.reject_audit_change() enabled=A
 -- trigger regulated_table.regulated_table_no_change: CREATE TRIGGER regulated_table_no_change BEFORE DELETE OR UPDATE ON part11.regulated_table FOR EACH ROW EXECUTE FUNCTION part11.reject_audit_change() enabled=A
 -- trigger regulated_table.regulated_table_no_truncate: CREATE TRIGGER regulated_table_no_truncate BEFORE TRUNCATE ON part11.regulated_table FOR EACH STATEMENT EXECUTE FUNCTION part11.reject_audit_change() enabled=A
+-- trigger schema_migration.schema_migration_insert_guard: CREATE TRIGGER schema_migration_insert_guard BEFORE INSERT ON part11.schema_migration FOR EACH ROW EXECUTE FUNCTION part11.schema_migration_guard() enabled=A
 -- trigger schema_migration.schema_migration_no_change: CREATE TRIGGER schema_migration_no_change BEFORE DELETE OR UPDATE ON part11.schema_migration FOR EACH ROW EXECUTE FUNCTION part11.reject_audit_change() enabled=A
 -- trigger schema_migration.schema_migration_no_truncate: CREATE TRIGGER schema_migration_no_truncate BEFORE TRUNCATE ON part11.schema_migration FOR EACH STATEMENT EXECUTE FUNCTION part11.reject_audit_change() enabled=A
 -- trigger setting.setting_audit: CREATE TRIGGER setting_audit AFTER INSERT OR DELETE OR UPDATE ON part11.setting FOR EACH ROW EXECUTE FUNCTION part11.config_after_change() enabled=A
@@ -1750,17 +2306,40 @@ CREATE INDEX signature_record_idx ON part11.signature USING btree (table_name, r
 
 -- Privileges held by roles other than the owner (PUBLIC included)
 -- EXECUTE on function part11.audit_chain_head() to part11_app
+-- EXECUTE on function part11.audit_chain_head() to part11_verify
 -- EXECUTE on function part11.is_safe_text(text,boolean) to part11_app
+-- EXECUTE on function part11.lock_chain() to part11_app
 -- EXECUTE on function part11.record_signatures(regclass,text) to part11_app
 -- EXECUTE on function part11.sign_record(regclass,text,integer,text,text,text,timestamp with time zone,text) to part11_app
 -- EXECUTE on function part11.verify_audit_chain() to part11_app
+-- EXECUTE on function part11.verify_audit_chain() to part11_verify
+-- EXECUTE on function part11.verify_controls() to part11_verify
 -- EXECUTE on function part11.verify_controls() to part11_app
+-- EXECUTE on function part11.verify_controls_global() to part11_verify
+-- EXECUTE on function part11.verify_controls_global() to part11_app
+-- EXECUTE on function part11.verify_controls_table(oid) to part11_app
+-- EXECUTE on function part11.verify_controls_table(oid) to part11_verify
+-- EXECUTE on function part11.verify_records() to part11_verify
 -- EXECUTE on function part11.verify_records() to part11_app
+-- EXECUTE on function part11.verify_records_table(oid) to part11_app
+-- EXECUTE on function part11.verify_records_table(oid) to part11_verify
+-- EXECUTE on function part11.verify_signatures() to part11_app
+-- EXECUTE on function part11.verify_signatures() to part11_verify
+-- USAGE on schema part11 to part11_verify
 -- USAGE on schema part11 to part11_app
 -- SELECT on table part11.audit_log to part11_app
+-- SELECT on table part11.audit_log to part11_verify
 -- SELECT on table part11.chain_state to part11_app
+-- SELECT on table part11.chain_state to part11_verify
+-- SELECT on table part11.regulated_table to part11_verify
 -- SELECT on table part11.regulated_table to part11_app
+-- SELECT on table part11.schema_migration to part11_verify
+-- SELECT on table part11.schema_migration to part11_app
 -- SELECT on table part11.setting to part11_app
+-- SELECT on table part11.setting to part11_verify
+-- SELECT on table part11.signature to part11_verify
 -- SELECT on table part11.signature to part11_app
 -- SELECT on table part11.signature_exclusion to part11_app
+-- SELECT on table part11.signature_exclusion to part11_verify
 -- SELECT on table part11.signature_meaning to part11_app
+-- SELECT on table part11.signature_meaning to part11_verify

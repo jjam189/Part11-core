@@ -62,27 +62,37 @@ def audited_transaction(
             " set_config('idle_in_transaction_session_timeout', '30000', true)",
             (actor.strip(), (reason or "").strip()),
         )
+        # Take the audit-trail lock before anything else, so concurrent audited transactions
+        # queue for it instead of deadlocking over records and tables (CORE-SYS-009)
+        conn.execute(_LOCK_CHAIN_SQL)
         yield conn
         status = conn.info.transaction_status
         if status == TransactionStatus.INERROR:
             # A database error was caught inside the block; PostgreSQL would turn the commit
             # into a silent rollback. Make the lost writes visible instead.
             raise AuditContextError("the transaction failed and was rolled back; nothing was saved")
+        ended = AuditContextError(
+            "the audited transaction was ended inside the block (COMMIT or ROLLBACK sent as SQL);"
+            " its outcome cannot be confirmed"
+        )
         if status != TransactionStatus.INTRANS:
-            # COMMIT or ROLLBACK was sent as SQL inside the block: the attributed transaction
-            # already ended, and the block cannot report whether its writes were kept.
-            raise AuditContextError(
-                "the audited transaction was ended inside the block (COMMIT or ROLLBACK sent as SQL);"
-                " its outcome cannot be confirmed"
-            )
+            raise ended
+        # A ROLLBACK or COMMIT AND CHAIN, or a ROLLBACK followed by another statement, leaves a
+        # new transaction open: the attribution belongs only to the transaction it was set in.
+        same = conn.execute(
+            "SELECT current_setting('part11.txid', true) = txid_current()::text"
+        ).fetchone()[0]
+        if not same:
+            raise ended
 
 
 # The same characters part11.is_safe_text refuses in the database: control characters, and
 # invisible or bidirectional formatting characters that could make recorded text display as
 # something else. Keep the two definitions identical (a test compares them).
 UNSAFE_TEXT_PATTERN = (
-    "[\u0000-\u001f\u007f-\u009f\u061c\u180e\u200b\u200e\u200f\u2028-\u202e"
-    "\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]"
+    "[\u0000-\u001f\u007f-\u009f\u00ad\u034f\u061c\u115f\u1160\u17b4\u17b5\u180e"
+    "\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\u3164\ufeff\uffa0\ufff9-\ufffb"
+    "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e00ff\U000e01f0-\U000e0fff]"
 )
 _UNSAFE_TEXT = re.compile(UNSAFE_TEXT_PATTERN)
 
@@ -137,6 +147,15 @@ def _attribute_migration(conn: psycopg.Connection, name: str, reason: str) -> No
     )
 
 
+# The statement that takes the audit-trail lock at the start of an audited transaction. Tests
+# that write to a database installed by a version before 0.9.0 (before migration 009 created
+# part11.lock_chain) replace it for that phase only.
+_LOCK_CHAIN_SQL = "SELECT part11.lock_chain()"
+
+UPGRADE_FLOOR = "007_config_and_dependencies.sql"
+SUPPORTED_POSTGRES_MAJOR = 16
+
+
 def apply_migrations(conn: psycopg.Connection) -> list[str]:
     """Apply unapplied migrations in order, as the schema owner only.
 
@@ -165,6 +184,17 @@ def apply_migrations(conn: psycopg.Connection) -> list[str]:
     if unknown:
         raise MigrationIntegrityError(
             f"this database was migrated by a newer or different version ({', '.join(unknown)})"
+        )
+    # Upgrades are supported from 0.7.0 (migration 007) onward; an earlier installation is
+    # reinstalled, not upgraded (REQUIREMENTS, Known limits)
+    if applied and UPGRADE_FLOOR not in applied:
+        raise MigrationIntegrityError(
+            "this database was installed by a version before 0.7.0; upgrades are supported from 0.7.0 onward"
+        )
+    major = conn.execute("SELECT current_setting('server_version_num')::int / 10000").fetchone()[0]
+    if major != SUPPORTED_POSTGRES_MAJOR:
+        raise MigrationIntegrityError(
+            f"PostgreSQL {SUPPORTED_POSTGRES_MAJOR} is required (the server is version {major})"
         )
 
     newly_applied: list[str] = []

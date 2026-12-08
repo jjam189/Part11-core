@@ -53,7 +53,7 @@ def verify_chain_independently(conn: psycopg.Connection) -> list[ChainProblem]:
     if state is None:
         return [ChainProblem(0, "chain state is missing")]
     # A server-side cursor streams entries, so memory stays flat however long the trail is
-    with _transaction_if_needed(conn), conn.cursor(name="part11_chain_scan") as cur:
+    with _transaction_if_needed(conn), conn.cursor(name="part11_chain_scan", binary=True) as cur:
         cur.itersize = 2000
         cur.execute(_ENTRY_SQL.replace("ORDER BY id", "WHERE id <= %s ORDER BY id"), (state[0],))
         for (entry_id, at, actor, reason, table, record, action, version,
@@ -144,6 +144,29 @@ _SNAPSHOT_CONSTRAINTS_SQL = (
     "SELECT c.relname, k.conname, pg_get_constraintdef(k.oid) FROM pg_constraint k"
     " JOIN pg_class c ON c.oid = k.conrelid WHERE c.relnamespace = 'part11'::regnamespace ORDER BY 1, 2"
 )
+
+
+@dataclass(frozen=True)
+class LedgerProblem:
+    migration: str
+    problem: str
+
+
+def verify_migration_ledger(conn: psycopg.Connection) -> list[LedgerProblem]:
+    """Compare the database's migration ledger with the migrations this package ships
+    (CORE-SYS-001): an unknown row, an altered checksum or a shipped migration that is not
+    applied is reported. Read-only; usable by the application and verification roles."""
+    from part11core.db import _migration_files, _sha256
+
+    shipped = {name: _sha256(sql) for name, sql in _migration_files()}
+    applied = dict(conn.execute("SELECT name, sha256 FROM part11.schema_migration").fetchall())
+    problems = [LedgerProblem(name, "ledger records a migration this version does not ship")
+                for name in sorted(set(applied) - set(shipped))]
+    problems += [LedgerProblem(name, "applied migration differs from the shipped version")
+                 for name in sorted(set(applied) & set(shipped)) if applied[name] != shipped[name]]
+    problems += [LedgerProblem(name, "shipped migration is not applied")
+                 for name in sorted(set(shipped) - set(applied))]
+    return problems
 
 
 def schema_snapshot(conn: psycopg.Connection) -> str:

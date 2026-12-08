@@ -385,7 +385,9 @@ def test_swapped_entries_are_detected(app_conn, owner_conn):
 @pytest.mark.req("CORE-AUD-006")
 def test_gap_created_through_chain_state_is_detected(app_conn, owner_conn):
     new_record(app_conn)
-    owner_conn.execute("UPDATE part11.chain_state SET last_id = last_id + 5")
+    with pytest.raises(psycopg.Error, match="no user is attributed"):
+        owner_conn.execute("UPDATE part11.chain_state SET last_id = last_id + 5")   # guarded since 0.9.0
+    bypass_controls(owner_conn, ["part11.chain_state"], "UPDATE part11.chain_state SET last_id = last_id + 5")
     new_record(app_conn)
     assert any("not consecutive" in p.problem for p in verify_audit_chain(app_conn))
 

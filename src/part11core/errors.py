@@ -1,8 +1,11 @@
 """Exceptions and the SQLSTATE codes raised by the database controls.
 
 Every refusal raised by a core function or trigger uses a code in the P1xxx range, so callers
-can tell a compliance refusal from an ordinary database error without parsing messages. Table
-constraints back these checks up and are not expected to fire.
+can tell a compliance refusal from an ordinary database error without parsing messages.
+Constraints on the audit trail, signatures and regulated records back these checks up and are
+not expected to fire. Invalid signature meanings and separation-of-duties rules are refused by
+ordinary check and foreign key constraints (23514, 23503); an invalid setting is accepted but
+disables signing (P1211) and is reported by the control check.
 """
 
 from __future__ import annotations
@@ -18,6 +21,8 @@ HARD_DELETE = "P1107"
 CHAIN_STATE_MISSING = "P1108"
 RECORD_ID_INVALID = "P1109"
 REASON_INVALID = "P1110"
+JSONB_NULL = "P1111"
+CHAIN_STATE_GUARD = "P1112"
 
 # Electronic signatures
 PRINTED_NAME_REQUIRED = "P1201"
@@ -41,6 +46,8 @@ REGULATED_TABLE_RULES = "P1303"
 NON_CORE_DEPENDENCY = REGULATED_TABLE_RULES  # name used before 0.8.0
 CONFIG_KEY_RENAME = "P1304"
 CONCURRENT_INDEX = "P1305"
+REGISTRATION_ISOLATION = "P1306"
+VALUE_CHANGE = "P1307"
 
 # Verification
 VERIFY_ISOLATION = "P1401"

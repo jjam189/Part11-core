@@ -41,8 +41,9 @@ def ddl_entries(conn):
 @pytest.mark.parametrize("ddl", UNATTRIBUTED)
 def test_unattributed_ddl_on_controlled_objects_is_rolled_back(app_conn, owner_conn, ddl):
     new_record(app_conn)
-    # Refused for lack of attribution, or (renames, rules) refused outright even if attributed
-    with pytest.raises(psycopg.Error, match="no user is attributed|cannot be renamed|would break the rules"):
+    # Refused for lack of attribution, or refused outright even if attributed (renames, rules,
+    # dropping or disabling core triggers, dropping the table)
+    with pytest.raises(psycopg.Error, match="no user is attributed|cannot be renamed|would break the rules|cannot be dropped"):
         owner_conn.execute(ddl)
     assert verify_controls(app_conn) == []  # nothing changed
 
@@ -57,12 +58,19 @@ def test_ddl_without_reason_is_rolled_back(owner_conn):
 @pytest.mark.req("CORE-SYS-008")
 def test_attributed_ddl_is_audited(app_conn, owner_conn):
     owner_ddl(owner_conn, "ALTER TABLE public.em_result ADD COLUMN note text", reason="CC-2026-040: add note")
-    owner_ddl(owner_conn, "DROP TRIGGER part11_no_delete ON public.em_result", reason="CC-2026-041: test drop")
+    owner_ddl(owner_conn, "CREATE INDEX em_note_idx ON public.em_result (note)", reason="CC-2026-041: index")
+    owner_ddl(owner_conn, "DROP INDEX public.em_note_idx", reason="CC-2026-042: drop index")
     entries = ddl_entries(app_conn)
     assert entries[0][:5] == (DBA, "CC-2026-040: add note", "public.em_result", "public.em_result", "ALTER TABLE")
-    assert any(e[5] and "part11_no_delete" in e[3] for e in entries), entries
+    assert any(e[5] and "em_note_idx" in e[3] for e in entries), entries
     assert verify_audit_chain(app_conn) == [] and verify_chain_independently(app_conn) == []
-    assert any("part11_no_delete is missing" in p.problem for p in verify_controls(app_conn))
+    assert verify_controls(app_conn) == []
+    # Core control triggers cannot be dropped or disabled, even under attribution
+    for ddl in ("DROP TRIGGER part11_no_delete ON public.em_result",
+                "ALTER TABLE public.em_result DISABLE TRIGGER part11_no_delete",
+                "ALTER TABLE public.em_result ENABLE TRIGGER part11_after_write"):
+        with pytest.raises(psycopg.Error, match="cannot be dropped"):
+            owner_ddl(owner_conn, ddl, reason="CC-2026-043: weaken a control")
 
 
 @pytest.mark.req("CORE-SYS-008")

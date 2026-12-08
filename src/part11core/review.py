@@ -48,7 +48,8 @@ def record_history(conn: psycopg.Connection, table: str, record_id: str) -> list
     """Every audit entry for one record, oldest first, including signatures."""
     # The audited JSON is read as text and parsed with exact decimals: a float would round
     # numbers and hide a change of recorded precision (0.10 to 0.100)
-    rows = conn.execute(
+    # Binary results: timestamps are read the same way whatever the session's DateStyle
+    rows = conn.cursor(binary=True).execute(
         "SELECT a.id, a.occurred_at, a.actor, a.action, a.reason, a.record_version,"
         " a.old_data::text, a.new_data::text"
         " FROM part11.audit_log a"
@@ -82,9 +83,26 @@ def _canonical(value: Any) -> str:
 
 
 def verify_controls(conn: psycopg.Connection) -> list[ControlProblem]:
-    """Return every problem with the database controls. An empty list means all intact."""
-    rows = conn.execute("SELECT object_name, problem FROM part11.verify_controls()").fetchall()
+    """Return every problem with the database controls. An empty list means all intact.
+
+    On an autocommit connection each regulated table is checked in its own statement, so
+    verification holds at most one table lock at a time (CORE-SYS-009).
+    """
+    if conn.autocommit:
+        rows = []
+        for (oid,) in _regulated_oids(conn):
+            rows += conn.execute("SELECT object_name, problem FROM part11.verify_controls_table(%s)",
+                                 (oid,)).fetchall()
+        # Last, so a change made while the tables were being checked (a table dropped behind
+        # the controls, for example) is reported by this run, not only the next one
+        rows += conn.execute("SELECT object_name, problem FROM part11.verify_controls_global()").fetchall()
+    else:
+        rows = conn.execute("SELECT object_name, problem FROM part11.verify_controls()").fetchall()
     return [ControlProblem(r[0], r[1]) for r in rows]
+
+
+def _regulated_oids(conn: psycopg.Connection) -> list[tuple[int]]:
+    return conn.execute("SELECT table_oid FROM part11.regulated_table ORDER BY table_name").fetchall()
 
 
 @dataclass(frozen=True)
@@ -101,7 +119,14 @@ def verify_records(conn: psycopg.Connection) -> list[RecordProblem]:
     audited records missing from their table, and signatures that do not match their SIGN
     entries in either direction. An empty list means data and audit trail agree.
     """
-    rows = conn.execute("SELECT table_name, record_id, problem FROM part11.verify_records()").fetchall()
+    if conn.autocommit:
+        rows = []
+        for (oid,) in _regulated_oids(conn):
+            rows += conn.execute("SELECT table_name, record_id, problem FROM part11.verify_records_table(%s)",
+                                 (oid,)).fetchall()
+        rows += conn.execute("SELECT table_name, record_id, problem FROM part11.verify_signatures()").fetchall()
+    else:
+        rows = conn.execute("SELECT table_name, record_id, problem FROM part11.verify_records()").fetchall()
     return [RecordProblem(r[0], r[1], r[2]) for r in rows]
 
 
@@ -121,9 +146,10 @@ class DeploymentWarning:
 def verify_deployment(conn: psycopg.Connection) -> list[DeploymentWarning]:
     """Advisory checks on how the database is deployed (CORE-SYS-011).
 
-    These do not prove tampering; they flag two set-ups that weaken the controls' guarantees:
-    a core schema owner that is a superuser, and one that can log in directly. The other
-    deployment requirements (README) cannot be checked from inside the database.
+    These do not prove tampering; they flag set-ups that weaken the controls' guarantees: a
+    core schema owner that is a superuser or can log in directly, and a missing read-only
+    verification role. The other deployment requirements (README) cannot be checked from
+    inside the database.
     """
     warnings: list[DeploymentWarning] = []
     owner = conn.execute(
@@ -138,4 +164,9 @@ def verify_deployment(conn: psycopg.Connection) -> list[DeploymentWarning]:
     if can_login:
         warnings.append(DeploymentWarning(
             name, "the core schema owner can log in directly; make it NOLOGIN and use it only through audited break-glass SET ROLE"))
+    if conn.execute("SELECT to_regrole('part11_verify') IS NULL").fetchone()[0]:
+        warnings.append(DeploymentWarning(
+            "part11_verify",
+            "the read-only verification role does not exist; create it and apply its grants"
+            " (README, deployment requirements)"))
     return warnings

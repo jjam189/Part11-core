@@ -12,6 +12,7 @@ Run with ``--trace-out traceability.csv`` to write a requirement-to-test trace f
 
 from __future__ import annotations
 
+import contextlib
 import os
 import uuid
 
@@ -127,6 +128,20 @@ def superuser_attack(owner_conn, sql, params=None):
         _set_event_triggers(owner_conn, "DISABLE")
         owner_conn.execute(sql, params)
         _set_event_triggers(owner_conn, "ENABLE ALWAYS")
+
+
+@contextlib.contextmanager
+def legacy_schema():
+    """Write through this version's helpers to a database installed by a version before 0.9.0,
+    which has no part11.lock_chain (used only by upgrade tests, before the upgrade)."""
+    from part11core import db
+
+    original = db._LOCK_CHAIN_SQL
+    db._LOCK_CHAIN_SQL = "SELECT 1"
+    try:
+        yield
+    finally:
+        db._LOCK_CHAIN_SQL = original
 
 
 def owner_ddl(owner_conn, sql, reason="CC-TEST-001: approved test schema change"):

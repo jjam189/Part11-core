@@ -30,11 +30,13 @@ from fastapi import Depends, HTTPException, Request, status
 
 from part11core.db import audited_transaction
 from part11core.errors import (
+    AuditContextError,
     AuthenticationError,
     AuthorizationError,
     ReauthenticationRequired,
     RetryableError,
     SignatureRejected,
+    is_control_error,
 )
 from part11core.identity import Principal, TokenValidator, require_role
 from part11core.signatures import DEFAULT_SIGNING_ROLES, sign_record
@@ -151,11 +153,24 @@ class Part11:
             with connect(self.dsn) as conn:
                 with audited_transaction(conn, actor=user.actor, reason=reason):
                     yield conn
-        except (psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected):
+        except (psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected,
+                psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled):
             security_log.info("write conflicted with a concurrent change, retry advised: actor=%r", user.actor)
             raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                                 "the change conflicted with a concurrent change; retry",
                                 headers={"Retry-After": "1"}) from None
+        except AuditContextError as exc:
+            # An invalid reason or attribution supplied with the request, or a transaction
+            # the block could not confirm: the change was not saved
+            security_log.warning("audited change refused: actor=%r %r", user.actor, str(exc))
+            raise HTTPException(422, str(exc)) from None
+        except psycopg.Error as exc:
+            if not is_control_error(exc.sqlstate):
+                raise
+            security_log.warning("change refused by a control: actor=%r %r", user.actor,
+                                 exc.diag.message_primary)
+            raise HTTPException(status.HTTP_409_CONFLICT,
+                                exc.diag.message_primary or "refused by a control") from None
 
     def sign(
         self,

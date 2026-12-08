@@ -26,7 +26,7 @@ def test_verify_reports_clean_system(database, app_conn, capsys, tmp_path):
     status, report = run(capsys, "verify", "--dsn", dsn, "--anchors", anchors)
     assert status == 0 and report["ok"] is True
     assert set(report["checks"]) == {"audit_chain", "audit_chain_independent", "records", "controls",
-                                     "function_integrity", "anchors"}
+                                     "function_integrity", "migration_ledger", "anchors"}
 
 
 @pytest.mark.req("CORE-SYS-009")
@@ -41,7 +41,7 @@ def test_verify_exits_nonzero_and_names_the_problem(database, app_conn, owner_co
 
 @pytest.mark.req("CORE-SYS-009")
 def test_verify_reports_a_check_that_cannot_run(database, app_conn, owner_conn, capsys):
-    owner_conn.execute("REVOKE EXECUTE ON FUNCTION part11.verify_records() FROM part11_app")
+    owner_conn.execute("REVOKE EXECUTE ON FUNCTION part11.verify_signatures() FROM part11_app")
     status, report = run(capsys, "verify", "--dsn", _dsn_with(dbname=database, user=APP_ROLE, password=APP_PASSWORD))
     assert status == 2 and "error" in report["checks"]["records"]
 

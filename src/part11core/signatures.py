@@ -56,6 +56,11 @@ class Signature:
         return f"Electronically signed by {who} on {when}. Meaning: {self.meaning_display}."
 
 
+# Transient conditions: retrying the same request can succeed
+_TRANSIENT = (psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected,
+              psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled)
+
+
 def sign_record(
     conn: psycopg.Connection,
     signer: Principal,
@@ -122,7 +127,7 @@ def sign_record(
             sqlstate[:2] in ("22", "23", "42") and sqlstate != "42501"
         ):
             raise SignatureRejected(exc.diag.message_primary or str(exc)) from None
-        if isinstance(exc, (psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected)):
+        if isinstance(exc, _TRANSIENT):
             raise RetryableError("the signature conflicted with a concurrent change; retry") from None
         raise
     if row is None or row[0] is None:  # never report a signature that was not created
@@ -132,7 +137,8 @@ def sign_record(
 
 def record_signatures(conn: psycopg.Connection, table: str, record_id: str) -> list[Signature]:
     """Every signature on a record, oldest first, with whether each still applies and verifies."""
-    rows = conn.execute(
+    rows = conn.cursor(binary=True).execute(  # binary: independent of the session DateStyle
+
         "SELECT signature_id, record_version, meaning, meaning_display, signer_actor,"
         " signer_name, signer_username, comment, signed_at, applies_to_current, verified"
         " FROM part11.record_signatures(%s::regclass, %s)",

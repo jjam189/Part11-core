@@ -134,8 +134,10 @@ def test_drops_on_quoted_table_names_are_controlled(app_conn, owner_conn):
         ' version integer NOT NULL DEFAULT 1, is_deleted boolean NOT NULL DEFAULT false)'
     )
     owner_ddl(owner_conn, "SELECT part11.register_table('public.\"EmResult\"')", reason="CC-12: register EmResult")
-    with pytest.raises(psycopg.Error, match="no user is attributed"):
+    with pytest.raises(psycopg.Error, match="no user is attributed|cannot be dropped"):
         owner_conn.execute('DROP TRIGGER part11_no_delete ON public."EmResult"')
+    with pytest.raises(psycopg.Error, match="cannot be dropped"):
+        owner_ddl(owner_conn, 'DROP TABLE public."EmResult"', reason="CC-13: drop EmResult")
 
 
 @pytest.mark.req("CORE-SYS-003")
@@ -240,15 +242,18 @@ def test_independent_verifier_has_no_false_alarms_under_write_load(database, app
     threads = [threading.Thread(target=writer) for _ in range(3)]
     for t in threads:
         t.start()
+    checks, deadline = 0, time.monotonic() + 20
     try:
-        for _ in range(15):
+        # Keep verifying until the writers have committed plenty of entries during the checks
+        while (checks < 15 or len(writes) < 100) and time.monotonic() < deadline and not errors:
             assert verify_chain_independently(app_conn) == []
+            checks += 1
     finally:
         stop.set()
         for t in threads:
             t.join(10)
     assert errors == []
-    assert len(writes) > 15  # the check really ran under load
+    assert checks >= 15 and len(writes) >= 100  # the check really ran under load
 
 
 # ---------------------------------------------------------------------------

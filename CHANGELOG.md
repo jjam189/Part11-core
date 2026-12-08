@@ -1,16 +1,81 @@
 # Changelog
 
+## 0.9.0 (red-team round 5)
+
+Round 5 attacked 0.8.0 from six angles: the application role and API, superuser catalog
+edits, the regulated-table rules, regressions in the 0.8.0 code, concurrency and failure
+modes, and an internal FDA-style review of the documentation and evidence. Every confirmed
+finding was reproduced before it was fixed and has a regression test
+(tests/test_round5_regressions.py). All six round-5 attack suites were then rerun against
+0.9.0. Every attack fails except one whose premise changed: `verify` still waits for a lock
+held by the application role, but for at most 30 seconds before exiting with status 2 (the
+attack watched for 8 seconds). Every test the agents marked as behaviour to keep passes,
+except one that needed two audited writers to deadlock, which the new lock order prevents;
+the 503 answer to a deadlock is covered by a regression test instead. Database fixes ship as
+migration 009.
+
+The main changes are allowlists in place of denylists (expression functions, types and
+privileges), verification that holds one table lock at a time under its own read-only role,
+and a lock order that makes audited writers queue instead of deadlocking.
+
+| Severity | Source | Finding | Fix |
+| --- | --- | --- | --- |
+| High | Superuser | Setting `relchecks`, `relhastriggers` or `relhasindex` to zero in `pg_class` silently disabled a regulated table's constraints, triggers or indexes, and every check stayed clean. | The control check compares the cached catalog flags of regulated and core tables with the catalog. |
+| High | Rules | `pg_input_is_valid` (through a domain) and `satisfies_hash_partition` could run user code from a CHECK constraint. | Expression functions now come from an allowlist of immutable built-ins; anything else is refused by name. |
+| High | Rules (superuser) | A built-in function redefined in place, or with its volatility changed, defeated the expression rules without detection. | A fingerprint of the built-in functions, operators, casts, types, operator classes, access methods and languages is recorded in the audit trail and compared by the control check (CORE-SYS-012). |
+| Medium | Rules | Text search configurations and dictionaries named at run time (`regconfig`, `regdictionary`) escaped change control. | Types in expressions are limited to the column-type allowlist. |
+| Medium | Rules | `CREATE TABLE ... INHERITS`, `ATTACH PARTITION` and `ALTER EXTENSION ... ADD TABLE` pulled a regulated table into inheritance, partitioning or an extension without attribution, and a child table's rows could be signed. | Refused after every command, attributed or not; signing reads only the table itself. |
+| Medium | Rules | `ALTER COLUMN ... TYPE ... USING` rewrote recorded values with no record-level audit; an approved precision change left a permanent alarm. | A schema change that alters any stored value's text is refused (P1307); widening is still allowed. |
+| Medium | Concurrency | Index changes that take weak locks (rename, fillfactor) raised false structure alarms in 310 of 537 checks. | Change control locks the regulated table before recording its structure. |
+| Medium | Concurrency, regressions | Verification held every table lock until it ended, so it deadlocked with two-table schema changes and stalled writers. | The library checks one table per statement on autocommit connections. |
+| Medium | Concurrency | A table dropped while verification waited produced a syntax error (a bare OID in `LOCK TABLE`), and the command-line tool exited 2. | Tables are locked by qualified name, a missing table is skipped, and the database-wide checks run last so the drop is reported in the same run. |
+| Medium | Regressions | A read-only identity could not run verification without granting privileges that the control check then reported. | A `part11_verify` role with exactly the grants verification needs, accepted by the privilege allowlist. |
+| Medium | Regressions | Tables registered under 0.7.0 with types that 0.8.0 refuses were reported forever and every change to them was refused. | Their existing problems are accepted in the audit trail at upgrade (still reported); changes that add no new problem are allowed; remediation documented (README, "Upgrading"). |
+| Medium | Regressions | An attributed `DROP TABLE` of a regulated table was accepted and then reported forever. | Dropping a regulated table or its core triggers is refused (P1303): records must be retained. |
+| Medium | Internal FDA-style review | The trace file could not show what ran: a 2-test run produced the same header as a full run. | The header records pytest arguments, collected, deselected and run counts, untagged tests, exit status, installed version and import location; requirements with no executed test are listed as "not run". |
+| Medium | Internal FDA-style review | CI evidence always showed an unclean working tree. | Build outputs and trace files are ignored by git. |
+| Medium | Internal FDA-style review | Ten requirement phrases had no test, and five tests were tagged with requirements they do not evidence. | Tests added for each phrase; tags corrected. |
+| Medium | Internal FDA-style review | 11.10(g) was marked Implemented (software) although role checks run in the application, and the README said `verify_records` detects forged signatures, which owner forgeries pass. | 11.10(g) is Partial; the README states what reconciliation detects and points to the known limit. |
+| Low | Application | `ROLLBACK` followed by another statement, `ROLLBACK AND CHAIN` and `COMMIT AND CHAIN` inside an audited block were reported as success. | The block confirms at its end that it is still in the transaction it attributed. |
+| Low | Application | During an identity provider outage, every token with an unknown key ID triggered a key-set fetch. | Every fetch goes through the 60-second limiter, with a 5-second timeout, and the last good key set stays in use. |
+| Low | Application | A lock held by the application role made `verify` wait indefinitely. | Lock timeout (30 s) and statement timeout (15 min), exit 2. |
+| Low | Application | With `standard_conforming_strings` off, the `CONCURRENTLY` refusal and the expression rules could be skipped. | Every core function pins the setting, and the control check reports any that does not. |
+| Low | Concurrency | Registration under REPEATABLE READ or SERIALIZABLE checked a stale snapshot. | Registration runs only in READ COMMITTED (P1306). |
+| Low | Concurrency | A lock timeout in an audited write surfaced as a server error. | 503 with Retry-After, with statement timeouts; control refusals 409 and invalid attribution 422. |
+| Low | Rules | Statistics objects on expressions could run user functions outside change control. | Statistics may cover plain columns only and are change-controlled, as are sequences owned by regulated tables. |
+| Low | Regressions, rules | An index build was refused when a comment, quoted name or string contained "concurrently". | Comments, quoted identifiers and literals are removed before the check. |
+| Low | Regressions | A jsonb change from SQL NULL to the JSON literal `null` was recorded as no change. | The JSON literal `null` is refused in jsonb columns (P1111). |
+| Low | Regressions | The command-line tool failed every run where the database's default isolation was not READ COMMITTED. | It sets READ COMMITTED itself. |
+| Low | Internal FDA-style review | A non-superuser schema owner could change the chain state and the migration ledger without attribution, and the ledger was never checked. | Guard triggers (P1112, attribution required) and a ledger check in `verify`. |
+| Low | Internal FDA-style review | A 0.6.0 database was upgraded silently although upgrades start at 0.7.0; PostgreSQL 16 was required but not enforced. | Both refused by the migration runner. |
+| Low | Internal FDA-style review | `record_history` and `record_signatures` failed under DateStyle 'SQL, DMY'. | Binary result formats. |
+| Low | Internal FDA-style review | Wording: constraints "not expected to fire" (configuration tables use them), an undefined matrix status, 11.50(a) without its client configuration, the 0.8.0 count of attacks still reproducing (five, not four), the "FDA audit" label, and an incomplete list of invisible characters. | Corrected, including the unsafe-character list (soft hyphen, Hangul fillers, tag characters and other default-ignorables). |
+| Low | Found while verifying | Two audited writers crossing two records, or a writer and a signer, could deadlock through the audit-trail lock. | Audited transactions and signatures take the audit-trail lock before any other. |
+| Low | Found while verifying | A broad but legitimate schema using `AT TIME ZONE` was refused. | `timezone`, `age`, `array_length` and `cardinality` added to the allowlist. |
+| Observation | Application | An out-of-range chain position hint failed the write with a non-P1 error. | The hint is used only when valid; otherwise the chain state is read normally. |
+
+Documented rather than changed: the schema owner can still write a consistent signature with
+ordinary writes (characterized by a test); PostgreSQL 16 fires no event trigger for
+`REINDEX CONCURRENTLY`; registration resets a table's privileges; a superuser can edit the
+system catalogs in ways no in-database check can fully rule out.
+
+Behaviour changes: regulated tables cannot be dropped; schema changes that alter recorded
+values are refused; expressions use an allowlist; jsonb columns refuse the JSON literal null;
+registration runs only in READ COMMITTED; audited transactions take the audit-trail lock when
+they begin; verification should run under a `part11_verify` member.
+
 ## 0.8.0 (red-team round 4)
 
 Round 4 attacked 0.7.0 from five angles: the application role and API, superuser detection,
-regressions in the 0.7.0 code, concurrency and failure modes, and a fresh FDA documentation
-audit. A non-superuser schema owner was tested directly. Every confirmed finding was
+regressions in the 0.7.0 code, concurrency and failure modes, and a fresh internal FDA-style
+review of the documentation. A non-superuser schema owner was tested directly. Every confirmed finding was
 reproduced before it was fixed, has a regression test (tests/test_round4_regressions.py,
 tests/test_nonsuperuser_owner.py), and the round-4 attack suites were rerun against the fixes.
-Every attack now fails except four whose behaviour is documented rather than changed:
+Every attack now fails except five whose behaviour is documented rather than changed:
 upgrading from 0.6.0 (no longer supported), the deadlock between a two-table schema change and
-a writer, how long a rebaseline holds the chain lock, and the 60-second clock allowance on a
-token's authentication time. Database fixes ship as migration 008.
+a writer, how long a rebaseline holds the chain lock, the 60-second clock allowance on a
+token's authentication time, and the schema owner's consistent signature forgery. (Corrected
+in 0.9.0; this entry originally said four.) Database fixes ship as migration 008.
 
 The main change is narrower scope. Most findings came from features that could not be fully
 controlled, so a regulated table now accepts only what can be audited exactly and changed only
@@ -19,12 +84,12 @@ under change control (README, "Regulated-table rules").
 | Severity | Source | Finding | Fix |
 | --- | --- | --- | --- |
 | High | Superuser | The structural baseline was read from an unchained registry column: a superuser could drop a CHECK, move the baseline, and leave every check clean. | The baseline comes only from hash-chained registration, baseline and DDL entries; 0.8.0 baselines every registered table in the chain. |
-| High | FDA audit | EXECUTE grants on core functions to roles other than PUBLIC (for example `write_audit` to the application role) went unreported. | Function, table, column, schema and default privileges checked against an allowlist, plus the attributes of roles holding `part11_app`. |
+| High | Internal FDA-style review | EXECUTE grants on core functions to roles other than PUBLIC (for example `write_audit` to the application role) went unreported. | Function, table, column, schema and default privileges checked against an allowlist, plus the attributes of roles holding `part11_app`. |
 | High | Regressions | Quoted registered names (mixed case, reserved words, spaces) raised a permanent false "renamed" alarm. | Names compared in quoted form. |
 | Medium | Superuser | Column-level grants on regulated and core tables went unreported. | Included in the privilege allowlist. |
 | Medium | Application | Array and json columns recorded some value changes as no change; the review screen rounded numbers. | Only exactly recordable types are accepted; audited JSON is compared as text and reviewed with exact decimals. |
-| Medium | Application, FDA audit | `PGSERVICE` bypassed the TLS requirement before the post-connect check could run. | Refused before connecting, with malformed connection strings. |
-| Medium | FDA audit | Domain changes escaped change control. | Domains, enums and other user-defined types are refused on regulated tables. |
+| Medium | Application, internal FDA-style review | `PGSERVICE` bypassed the TLS requirement before the post-connect check could run. | Refused before connecting, with malformed connection strings. |
+| Medium | Internal FDA-style review | Domain changes escaped change control. | Domains, enums and other user-defined types are refused on regulated tables. |
 | Medium | Found while fixing | A custom operator, a non-built-in collation, a function a superuser created in pg_catalog, or a built-in that runs arbitrary SQL (`query_to_xml`) or changes the session (`set_config`) could hide code in a constraint or default. | Expressions are read from their parsed trees and may use only built-in, non-volatile objects (with a short list of value generators). |
 | Medium | Regressions, concurrency | An attributed configuration key rename left a permanent false alarm. | Key renames refused (P1304); delete and re-add instead. |
 | Medium | Regressions | `CREATE`/`DROP INDEX CONCURRENTLY` could never be attributed and left half-built or half-dropped indexes. | Refused before they start (P1305), by a third event trigger. |
@@ -35,7 +100,7 @@ under change control (README, "Regulated-table rules").
 | Medium | Concurrency | Verification waiting on an approved table rewrite reported every record as deleted, and attributed DDL mid-check raised false structure alarms. | Verification locks each table, reads it with a fresh snapshot, and runs only in READ COMMITTED (P1401). |
 | Medium | Superuser (reassessed) | A precision change (0.10 to 0.100) behind the controls passed reconciliation, because jsonb treats the values as equal. | All audited JSON comparisons use exact text. |
 | Medium | Regressions | 0.6.0 databases with a re-registered name could not upgrade, contradicting the upgrade claim. | Upgrade support now starts at 0.7.0, with a retained upgrade test. |
-| Medium | FDA audit | "Tested with a non-superuser owner" and "0.6.0 upgrades cleanly" had no retained tests. | tests/test_nonsuperuser_owner.py and an upgrade test from 0.7.0. |
+| Medium | Internal FDA-style review | "Tested with a non-superuser owner" and "0.6.0 upgrades cleanly" had no retained tests. | tests/test_nonsuperuser_owner.py and an upgrade test from 0.7.0. |
 | Low | Concurrency | Bulk writes in one transaction cost O(N²) (12,000 rows took 7.7 s). | The chain position is read directly within a transaction: 16,000 rows take 4.2 s, linearly. |
 | Low | Concurrency | `COMMIT` or `ROLLBACK` sent as SQL inside an audited block was reported as success. | Reported as an error. |
 | Low | Concurrency | Rows committed while registration waited could never be reconciled. | Tables must be empty when registered. |
@@ -43,10 +108,10 @@ under change control (README, "Regulated-table rules").
 | Low | Application | NUL or unpaired surrogates in signature fields caused server errors; bidirectional and line-separator characters were accepted. | One definition of unsafe text, the same in Python and the database, applied to attributions, reasons, record IDs and signature fields. |
 | Low | Regressions | Text IDs over 256 characters could be written but never signed. | Record IDs limited to 256 safe characters at write time (P1109). |
 | Low | Regressions | The README usage example failed; the CLI crashed on a malformed DSN. | Example fixed and executed by a test; exit 2. |
-| Low | FDA audit | Reason and actor limits raised raw constraint errors (23514), contradicting "every control refuses with P1xxx". | P1101 and P1110 raised first; table constraints are a backstop. |
-| Low | FDA audit | Trace provenance never recorded a clean tree; dependency versions were missing. | Fixed, and dependency versions recorded. |
-| Low | FDA audit | Wording overstated or misstated behaviour: the re-authentication window, authentication time versus issue time, the WWW-Authenticate example, `verify_deployment` coverage, matrix statuses (11.70 was marked Implemented). | Corrected; matrix status key defines every status used; 11.70 is Partial. |
-| Low | FDA audit | Eight requirement phrases had no test; three tests were weaker than their tags. | Tests added; the primary-key test now uses PostgreSQL's scan counters; isolation tests require the serialization error. |
+| Low | Internal FDA-style review | Reason and actor limits raised raw constraint errors (23514), contradicting "every control refuses with P1xxx". | P1101 and P1110 raised first; table constraints are a backstop. |
+| Low | Internal FDA-style review | Trace provenance never recorded a clean tree; dependency versions were missing. | Fixed, and dependency versions recorded. |
+| Low | Internal FDA-style review | Wording overstated or misstated behaviour: the re-authentication window, authentication time versus issue time, the WWW-Authenticate example, `verify_deployment` coverage, matrix statuses (11.70 was marked Implemented). | Corrected; matrix status key defines every status used; 11.70 is Partial. |
+| Low | Internal FDA-style review | Eight requirement phrases had no test; three tests were weaker than their tags. | Tests added; the primary-key test now uses PostgreSQL's scan counters; isolation tests require the serialization error. |
 | Observation | Application | Unknown JWT key IDs made the service refetch the identity provider's key set on every request. | At most one refetch per 60 seconds. |
 
 Documented limits confirmed in this round, not changed: the schema owner can still write a
@@ -97,7 +162,7 @@ deployed, and 0.6.0 is the earliest supported upgrade source.
 
 A second swarm of five independent agents attacked 0.5.0: DDL change-control evasion,
 verifier evasion, regressions in the new code, concurrency and failure modes, and a fresh
-FDA documentation audit. Two agents were stopped before running tests; their concerns were
+internal FDA-style documentation review. Two agents were stopped before running tests; their concerns were
 then reproduced directly. Every confirmed finding has a regression test that the attack now
 fails (tests/test_round2_regressions.py). Database fixes ship as migration 006.
 

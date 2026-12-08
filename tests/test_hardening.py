@@ -175,7 +175,7 @@ def test_anchors_detect_a_full_rewrite_the_chain_alone_cannot(app_conn, owner_co
     for _ in range(5):
         new_record(app_conn)
     create_anchor(app_conn, store)
-    bypass_controls(owner_conn, ["part11.audit_log"], REWRITE_FROM_ENTRY.format(start=base + 3))
+    bypass_controls(owner_conn, ["part11.audit_log", "part11.chain_state"], REWRITE_FROM_ENTRY.format(start=base + 3))
 
     assert verify_audit_chain(app_conn) == []  # an internally consistent forgery
     problems = verify_anchors(app_conn, store.load())
@@ -191,7 +191,7 @@ def test_anchors_detect_removed_entries(app_conn, owner_conn, tmp_path):
         new_record(app_conn)
     create_anchor(app_conn, store)
     bypass_controls(
-        owner_conn, ["part11.audit_log"],
+        owner_conn, ["part11.audit_log", "part11.chain_state"],
         f"DELETE FROM part11.audit_log WHERE id = {base + 3};"
         f" UPDATE part11.chain_state SET last_id = {base + 2},"
         f" last_hash = (SELECT row_hash FROM part11.audit_log WHERE id = {base + 2})",
@@ -239,8 +239,6 @@ def test_replication_mode_no_longer_bypasses_controls(app_conn, owner_conn):
     "sabotage, expected",
     [
         ("ALTER TABLE part11.audit_log DISABLE TRIGGER audit_log_no_update_delete", "audit_log_no_update_delete is not enabled"),
-        ("ALTER TABLE public.em_result ENABLE TRIGGER part11_after_write", "part11_after_write is not enabled ALWAYS"),
-        ("DROP TRIGGER part11_no_delete ON public.em_result", "part11_no_delete is missing"),
         ("GRANT DELETE ON public.em_result TO part11_app", "holds DELETE on a regulated table"),
         ("GRANT SELECT ON public.em_result TO PUBLIC", "PUBLIC holds SELECT on a regulated table"),
         ("GRANT UPDATE ON part11.audit_log TO part11_app", "holds UPDATE on a core table"),
@@ -254,6 +252,18 @@ def test_verify_controls_detects_sabotage(app_conn, owner_conn, sabotage, expect
     owner_ddl(owner_conn, sabotage)
     problems = verify_controls(app_conn)
     assert any(expected in p.problem for p in problems), problems
+
+
+@pytest.mark.req("CORE-SYS-003")
+@pytest.mark.parametrize("sabotage, expected", [
+    ("ALTER TABLE public.em_result ENABLE TRIGGER part11_after_write", "part11_after_write is not enabled ALWAYS"),
+    ("DROP TRIGGER part11_no_delete ON public.em_result", "part11_no_delete is missing"),
+])
+def test_weakened_core_triggers_are_refused_and_reported_if_planted(app_conn, owner_conn, sabotage, expected):
+    with pytest.raises(psycopg.Error, match="cannot be dropped"):
+        owner_ddl(owner_conn, sabotage)
+    superuser_attack(owner_conn, sabotage)
+    assert any(expected in p.problem for p in verify_controls(app_conn))
 
 
 @pytest.mark.req("CORE-SYS-003", "CORE-REC-005")

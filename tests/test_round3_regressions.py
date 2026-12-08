@@ -8,7 +8,7 @@ import pytest
 from part11core import MigrationIntegrityError, SignatureRejected, apply_migrations, audited_transaction
 from part11core.review import rebaseline_table, record_history, verify_controls, verify_records
 from part11core.signatures import record_signatures, sign_record
-from tests.conftest import DBA, _dsn_with, bypass_controls, owner_ddl
+from tests.conftest import superuser_attack, DBA, _dsn_with, bypass_controls, owner_ddl
 from tests.test_signatures import TABLE, new_record, principal
 
 REVIEWER_OID = "aaaaaaaa-0000-4000-8000-000000000001"
@@ -46,7 +46,9 @@ def test_dotted_names_cannot_collide(owner_conn):
 def test_a_name_with_history_is_never_reused(app_conn, owner_conn):
     rid = new_record(app_conn)
     sign_record(app_conn, principal(REVIEWER_OID, ["EM.Reviewer"]), TABLE, rid, 1, "REVIEWED")
-    owner_ddl(owner_conn, "DROP TABLE public.em_result", reason="CC-21: retire table")
+    with pytest.raises(psycopg.Error, match="cannot be dropped"):
+        owner_ddl(owner_conn, "DROP TABLE public.em_result", reason="CC-21: retire table")
+    superuser_attack(owner_conn, "DROP TABLE public.em_result")   # only possible behind the controls
     owner_conn.execute(
         "CREATE TABLE public.em_result (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), location text NOT NULL,"
         " cfu integer NOT NULL, version integer NOT NULL DEFAULT 1, is_deleted boolean NOT NULL DEFAULT false)"

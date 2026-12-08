@@ -29,7 +29,7 @@ import psycopg
 from part11core.anchors import JsonlAnchorStore, create_anchor, verify_anchors
 from part11core.api import check_dsn_security, connect
 from part11core.db import verify_audit_chain
-from part11core.integrity import verify_chain_independently, verify_function_integrity
+from part11core.integrity import verify_chain_independently, verify_function_integrity, verify_migration_ledger
 from part11core.review import verify_controls, verify_deployment, verify_records
 
 
@@ -40,6 +40,7 @@ def _checks(anchor_path: str | None) -> list[tuple[str, Callable[[psycopg.Connec
         ("records", verify_records),
         ("controls", verify_controls),
         ("function_integrity", verify_function_integrity),
+        ("migration_ledger", verify_migration_ledger),
     ]
     if anchor_path:
         store = JsonlAnchorStore(anchor_path)
@@ -59,7 +60,12 @@ def _jsonable(item):
     return asdict(item) if is_dataclass(item) else item
 
 
-def run_verify(dsn: str, anchor_path: str | None) -> tuple[int, dict]:
+DEFAULT_LOCK_TIMEOUT = "30s"
+DEFAULT_STATEMENT_TIMEOUT = "15min"
+
+
+def run_verify(dsn: str, anchor_path: str | None, lock_timeout: str = DEFAULT_LOCK_TIMEOUT,
+               statement_timeout: str = DEFAULT_STATEMENT_TIMEOUT) -> tuple[int, dict]:
     report: dict = {"checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "checks": {}}
     status = 0
     if not anchor_path:
@@ -72,6 +78,11 @@ def run_verify(dsn: str, anchor_path: str | None) -> tuple[int, dict]:
         return 2, report
     with conn:
         conn.execute("SET default_transaction_read_only = on")
+        # Verification needs READ COMMITTED, whatever the database default; and a lock held by
+        # someone else, or a stuck query, ends the run with exit 2 instead of hanging it
+        conn.execute("SET default_transaction_isolation = 'read committed'")
+        conn.execute("SELECT set_config('lock_timeout', %s, false), set_config('statement_timeout', %s, false)",
+                     (lock_timeout, statement_timeout))
         # Deployment hardening is advisory: reported, but it does not change the exit status
         try:
             report["deployment"] = [_jsonable(w) for w in verify_deployment(conn)]
@@ -106,6 +117,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         p = sub.add_parser(name)
         p.add_argument("--dsn", default=os.environ.get("PART11_DSN"))
         p.add_argument("--anchors", required=(name == "anchor"))
+        if name == "verify":
+            p.add_argument("--lock-timeout", default=DEFAULT_LOCK_TIMEOUT)
+            p.add_argument("--statement-timeout", default=DEFAULT_STATEMENT_TIMEOUT)
     args = parser.parse_args(argv)
     if not args.dsn:
         parser.error("a DSN is required (--dsn or PART11_DSN)")
@@ -116,7 +130,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if args.command == "verify":
-        status, report = run_verify(args.dsn, args.anchors)
+        status, report = run_verify(args.dsn, args.anchors, args.lock_timeout, args.statement_timeout)
     else:
         status, report = run_anchor(args.dsn, args.anchors)
     print(json.dumps(report, indent=2, default=str))
