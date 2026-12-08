@@ -26,8 +26,6 @@ GRANT USAGE ON SCHEMA part11 TO part11_app;
 -- ---------------------------------------------------------------------------
 -- Audit log (CORE-AUD-001)
 -- ---------------------------------------------------------------------------
-CREATE SEQUENCE part11.audit_log_id_seq;
-
 CREATE TABLE part11.audit_log (
     id              bigint      PRIMARY KEY,
     occurred_at     timestamptz NOT NULL,           -- server clock (CORE-AUD-007)
@@ -46,8 +44,20 @@ CREATE TABLE part11.audit_log (
 CREATE INDEX audit_log_record_idx ON part11.audit_log (table_name, record_id, id);
 
 REVOKE ALL ON part11.audit_log FROM PUBLIC;
-REVOKE ALL ON SEQUENCE part11.audit_log_id_seq FROM PUBLIC;
 GRANT SELECT ON part11.audit_log TO part11_app;
+
+-- Chain state: a single row holding the newest entry's ID and hash. Every audit write updates
+-- this row, which serializes chain extension under any isolation level: READ COMMITTED writers
+-- queue behind each other, and a REPEATABLE READ or SERIALIZABLE writer with a stale snapshot
+-- fails with a serialization error instead of forking the chain (CORE-AUD-006). IDs are
+-- assigned from this row, so they are gapless.
+CREATE TABLE part11.chain_state (
+    singleton  boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    last_id    bigint  NOT NULL,
+    last_hash  text    NOT NULL
+);
+INSERT INTO part11.chain_state (last_id, last_hash) VALUES (0, repeat('0', 64));
+REVOKE ALL ON part11.chain_state FROM PUBLIC;
 
 -- ---------------------------------------------------------------------------
 -- Hashing (CORE-AUD-006)
@@ -60,7 +70,7 @@ CREATE FUNCTION part11.audit_row_hash(
     p_old_data jsonb, p_new_data jsonb
 ) RETURNS text
 LANGUAGE sql STABLE
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$
     SELECT encode(sha256(convert_to(concat_ws(E'\x1f',
         p_prev_hash,
@@ -82,15 +92,15 @@ LANGUAGE sql IMMUTABLE AS $$ SELECT repeat('0', 64) $$;
 
 -- ---------------------------------------------------------------------------
 -- Audit writer. SECURITY DEFINER so it runs as the schema owner; EXECUTE is revoked from
--- everyone else, so the only path into the audit log is through the row triggers
--- (CORE-AUD-005). The advisory lock serializes chain extension until commit.
+-- everyone else, so the only paths into the audit log are the core's own controls
+-- (CORE-AUD-005).
 -- ---------------------------------------------------------------------------
 CREATE FUNCTION part11.write_audit(
     p_table_name text, p_record_id text, p_action text, p_record_version integer,
     p_old_data jsonb, p_new_data jsonb
 ) RETURNS void
 LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog, part11
+SET search_path = pg_catalog, part11, pg_temp
 AS $$
 DECLARE
     v_actor  text := nullif(btrim(current_setting('part11.actor', true)), '');
@@ -98,33 +108,36 @@ DECLARE
     v_prev   text;
     v_id     bigint;
     v_at     timestamptz;
+    v_hash   text;
 BEGIN
     IF v_actor IS NULL THEN                                            -- CORE-AUD-002
         RAISE EXCEPTION 'part11: no user is attributed to this transaction'
             USING ERRCODE = 'P1101';
     END IF;
 
-    IF p_action IN ('UPDATE', 'SOFT_DELETE') AND v_reason IS NULL THEN -- CORE-AUD-003
+    IF p_action IN ('UPDATE', 'SOFT_DELETE', 'CONFIG') AND v_reason IS NULL THEN -- CORE-AUD-003
         RAISE EXCEPTION 'part11: a reason for change is required for %', p_action
             USING ERRCODE = 'P1102';
     END IF;
 
-    PERFORM pg_advisory_xact_lock(hashtext('part11.audit_chain'));
+    -- Claim the next position in the chain (row lock held until commit)
+    UPDATE part11.chain_state SET last_id = last_id + 1 WHERE singleton
+        RETURNING last_id, last_hash INTO v_id, v_prev;
 
-    SELECT row_hash INTO v_prev FROM part11.audit_log ORDER BY id DESC LIMIT 1;
-    v_prev := coalesce(v_prev, part11.genesis_hash());
-    v_id   := nextval('part11.audit_log_id_seq');
     v_at   := clock_timestamp();                                       -- CORE-AUD-007
+    v_hash := part11.audit_row_hash(v_prev, v_id, v_at, v_actor, v_reason, p_table_name,
+                                    p_record_id, p_action, p_record_version, p_old_data,
+                                    p_new_data);
 
     INSERT INTO part11.audit_log (
         id, occurred_at, actor, reason, table_name, record_id, action, record_version,
         old_data, new_data, prev_hash, row_hash
     ) VALUES (
         v_id, v_at, v_actor, v_reason, p_table_name, p_record_id, p_action, p_record_version,
-        p_old_data, p_new_data, v_prev,
-        part11.audit_row_hash(v_prev, v_id, v_at, v_actor, v_reason, p_table_name, p_record_id,
-                              p_action, p_record_version, p_old_data, p_new_data)
+        p_old_data, p_new_data, v_prev, v_hash
     );
+
+    UPDATE part11.chain_state SET last_hash = v_hash WHERE singleton;
 END
 $$;
 
@@ -190,7 +203,7 @@ $$;
 
 CREATE FUNCTION part11.regulated_after_write() RETURNS trigger
 LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog, part11
+SET search_path = pg_catalog, part11, pg_temp
 AS $$
 DECLARE
     v_action text;
@@ -214,6 +227,8 @@ BEGIN
     RETURN NULL;
 END
 $$;
+
+REVOKE ALL ON FUNCTION part11.regulated_after_write() FROM PUBLIC;
 
 -- ---------------------------------------------------------------------------
 -- register_table: attach the controls to a table that has id, version and is_deleted.
@@ -256,11 +271,12 @@ REVOKE ALL ON FUNCTION part11.register_table(regclass) FROM PUBLIC;
 CREATE FUNCTION part11.verify_audit_chain()
 RETURNS TABLE (entry_id bigint, problem text)
 LANGUAGE plpgsql STABLE SECURITY DEFINER
-SET search_path = pg_catalog, part11
+SET search_path = pg_catalog, part11, pg_temp
 AS $$
 DECLARE
     r      part11.audit_log%ROWTYPE;
     v_prev text := part11.genesis_hash();
+    v_last bigint := 0;
 BEGIN
     FOR r IN SELECT * FROM part11.audit_log ORDER BY id LOOP
         IF r.prev_hash <> v_prev THEN
@@ -276,7 +292,16 @@ BEGIN
             RETURN NEXT;
         END IF;
         v_prev := r.row_hash;
+        v_last := r.id;
     END LOOP;
+
+    IF NOT EXISTS (
+        SELECT 1 FROM part11.chain_state WHERE last_id = v_last AND last_hash = v_prev
+    ) THEN
+        entry_id := v_last;
+        problem  := 'chain state does not match the newest entry (newest entries removed or added)';
+        RETURN NEXT;
+    END IF;
 END
 $$;
 
@@ -285,8 +310,8 @@ GRANT EXECUTE ON FUNCTION part11.verify_audit_chain() TO part11_app;
 
 CREATE FUNCTION part11.audit_chain_head() RETURNS TABLE (entry_id bigint, row_hash text)
 LANGUAGE sql STABLE SECURITY DEFINER
-SET search_path = pg_catalog, part11
-AS $$ SELECT id, row_hash FROM part11.audit_log ORDER BY id DESC LIMIT 1 $$;
+SET search_path = pg_catalog, part11, pg_temp
+AS $$ SELECT last_id, last_hash FROM part11.chain_state WHERE last_id > 0 $$;
 
 REVOKE ALL ON FUNCTION part11.audit_chain_head() FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION part11.audit_chain_head() TO part11_app;

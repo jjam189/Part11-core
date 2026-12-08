@@ -14,23 +14,16 @@ Entra ID setup, per client:
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 import jwt
 
+from part11core.errors import AuthenticationError, AuthorizationError
+
 ALLOWED_ALGORITHMS = ("RS256",)  # CORE-IAM-002: asymmetric signatures only, never "none"
 CLOCK_SKEW_SECONDS = 60
-
-
-class AuthenticationError(Exception):
-    """The token is missing, invalid, expired, or not issued for this deployment."""
-
-
-class AuthorizationError(Exception):
-    """The user is authenticated but lacks the role the action requires."""
 
 
 @dataclass(frozen=True)
@@ -45,7 +38,8 @@ class IdentityConfig:
     name_claim: str = "name"
     username_claim: str = "preferred_username"
     tenant_id: str | None = None         # Entra: must match the "tid" claim when set
-    role_map: Mapping[str, str] = field(default_factory=dict)  # IdP role value -> app role
+    role_map: Mapping[str, str] = field(default_factory=dict)  # IdP role value -> app role;
+                                                               # empty grants no roles
 
     @classmethod
     def for_entra(
@@ -87,7 +81,8 @@ class Principal:
     """An authenticated user, as the rest of the core sees them."""
 
     actor: str                 # stable ID written to the audit trail
-    display_name: str          # printed name, used in signature manifestations
+    display_name: str          # for screens; falls back to username or actor
+    printed_name: str | None   # the name claim only; required to sign (21 CFR 11.50)
     username: str
     roles: frozenset[str]      # app roles after mapping
     auth_time: int | None      # epoch seconds of the last interactive authentication
@@ -96,13 +91,6 @@ class Principal:
 
     def has_role(self, role: str) -> bool:
         return role in self.roles
-
-    def authenticated_within(self, seconds: int, now: float | None = None) -> bool:
-        """True if the user authenticated interactively within the last ``seconds``."""
-        if self.auth_time is None:
-            return False
-        now = time.time() if now is None else now
-        return 0 <= now - self.auth_time <= seconds + CLOCK_SKEW_SECONDS
 
 
 SigningKeyResolver = Callable[[str], Any]
@@ -156,9 +144,12 @@ class TokenValidator:
         if not isinstance(actor, str) or not actor.strip():
             raise AuthenticationError(f"token has no {cfg.actor_claim!r} claim to identify the user")
 
+        name = claims.get(cfg.name_claim)
+        printed_name = name.strip() if isinstance(name, str) and name.strip() else None
         return Principal(
             actor=actor,
-            display_name=str(claims.get(cfg.name_claim) or claims.get(cfg.username_claim) or actor),
+            display_name=printed_name or str(claims.get(cfg.username_claim) or actor),
+            printed_name=printed_name,
             username=str(claims.get(cfg.username_claim) or ""),
             roles=map_roles(claims.get(cfg.roles_claim), cfg.role_map),
             auth_time=_int_or_none(claims.get("auth_time")),
@@ -168,12 +159,13 @@ class TokenValidator:
 
 
 def map_roles(raw: Any, role_map: Mapping[str, str]) -> frozenset[str]:
-    """Translate IdP role values to app roles. Unmapped values grant nothing (CORE-IAM-004)."""
-    if raw is None:
+    """Translate IdP role values to app roles (CORE-IAM-004).
+
+    Fails closed: unmapped values grant nothing, and an empty map grants no roles at all.
+    """
+    if raw is None or not role_map:
         return frozenset()
     values: Iterable[Any] = [raw] if isinstance(raw, str) else raw
-    if not role_map:
-        return frozenset(v for v in values if isinstance(v, str))
     return frozenset(role_map[v] for v in values if isinstance(v, str) and v in role_map)
 
 

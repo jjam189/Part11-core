@@ -155,14 +155,23 @@ def test_require_role_accepts_any_listed_role():
 
 
 @pytest.mark.req("CORE-IAM-005")
-def test_recent_authentication_is_detectable_for_signatures():
-    now = time.time()
-    fresh = validator().validate(make_token(auth_time=int(now) - 10))
-    stale = validator().validate(make_token(auth_time=int(now) - 3600))
-    missing = validator().validate(make_token(auth_time=None))
-    assert fresh.authenticated_within(60, now=now)
-    assert not stale.authenticated_within(60, now=now)
-    assert not missing.authenticated_within(60, now=now)
+def test_last_authentication_time_is_exposed_for_signatures():
+    now = int(time.time())
+    assert validator().validate(make_token(auth_time=now - 10)).auth_time == now - 10
+    assert validator().validate(make_token(auth_time=None)).auth_time is None
+
+
+@pytest.mark.req("CORE-IAM-004")
+def test_empty_role_map_grants_no_roles():
+    cfg = IdentityConfig.for_entra(TENANT, AUDIENCE)  # no role_map configured
+    v = TokenValidator(cfg, key_resolver=lambda token: IDP_KEY.public_key())
+    assert v.validate(make_token(roles=["EM.Approver", "Global.Admin"])).roles == frozenset()
+
+
+def test_printed_name_comes_only_from_name_claim():
+    p = validator().validate(make_token(name=None))
+    assert p.printed_name is None
+    assert p.display_name == "jane.doe@client.example"
 
 
 def test_okta_preset_uses_okta_conventions():

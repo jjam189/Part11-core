@@ -1,21 +1,27 @@
-"""Part 11 core: audit trail, versioned records and (later) electronic signatures."""
+"""Part 11 core: audit trail, versioned records, identity and electronic signatures."""
 
-from part11core.db import (
+from part11core.db import ChainProblem, apply_migrations, audit_chain_head, audited_transaction, verify_audit_chain
+from part11core.errors import (
     AuditContextError,
-    ChainProblem,
-    apply_migrations,
-    audit_chain_head,
-    audited_transaction,
-    verify_audit_chain,
+    AuthenticationError,
+    AuthorizationError,
+    MigrationIntegrityError,
+    ReauthenticationRequired,
+    SignatureRejected,
 )
 
 __all__ = [
     "AuditContextError",
+    "AuthenticationError",
+    "AuthorizationError",
     "ChainProblem",
+    "MigrationIntegrityError",
+    "ReauthenticationRequired",
+    "SignatureRejected",
     "apply_migrations",
     "audit_chain_head",
     "audited_transaction",
     "verify_audit_chain",
 ]
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"

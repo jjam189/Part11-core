@@ -42,7 +42,7 @@ GRANT SELECT ON part11.setting, part11.signature_meaning, part11.signature_exclu
 -- ---------------------------------------------------------------------------
 ALTER TABLE part11.audit_log DROP CONSTRAINT audit_log_action_check;
 ALTER TABLE part11.audit_log ADD CONSTRAINT audit_log_action_check
-    CHECK (action IN ('INSERT', 'UPDATE', 'SOFT_DELETE', 'SIGN'));
+    CHECK (action IN ('INSERT', 'UPDATE', 'SOFT_DELETE', 'SIGN', 'CONFIG'));
 
 CREATE TABLE part11.signature (
     id              uuid        PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -74,12 +74,12 @@ CREATE TRIGGER signature_no_truncate
 
 CREATE FUNCTION part11.content_hash(p_content jsonb) RETURNS text
 LANGUAGE sql IMMUTABLE
-SET search_path = pg_catalog
+SET search_path = pg_catalog, pg_temp
 AS $$ SELECT encode(sha256(convert_to(p_content::text, 'UTF8')), 'hex') $$;
 
 CREATE FUNCTION part11.setting_int(p_key text) RETURNS integer
 LANGUAGE sql STABLE
-SET search_path = pg_catalog, part11
+SET search_path = pg_catalog, part11, pg_temp
 AS $$ SELECT value::integer FROM part11.setting WHERE key = p_key $$;
 
 -- ---------------------------------------------------------------------------
@@ -99,7 +99,7 @@ CREATE FUNCTION part11.sign_record(
     p_comment          text DEFAULT NULL
 ) RETURNS uuid
 LANGUAGE plpgsql SECURITY DEFINER
-SET search_path = pg_catalog, part11
+SET search_path = pg_catalog, part11, pg_temp
 AS $$
 DECLARE
     v_actor     text := nullif(btrim(current_setting('part11.actor', true)), '');
@@ -203,7 +203,7 @@ RETURNS TABLE (
     signed_at timestamptz, applies_to_current boolean, verified boolean
 )
 LANGUAGE plpgsql STABLE SECURITY DEFINER
-SET search_path = pg_catalog, part11
+SET search_path = pg_catalog, part11, pg_temp
 AS $$
 DECLARE
     v_table   text;
@@ -221,12 +221,18 @@ BEGIN
            (v_current IS NOT NULL
             AND NOT (v_current ->> 'is_deleted')::boolean
             AND part11.content_hash(v_current) = s.content_hash),
-           EXISTS (
+           (EXISTS (
+               -- the signed content matches the audited content of that version
                SELECT 1 FROM part11.audit_log a
                WHERE a.table_name = s.table_name AND a.record_id = s.record_id
                  AND a.record_version = s.record_version AND a.action IN ('INSERT', 'UPDATE')
                  AND part11.content_hash(a.new_data) = s.content_hash
-           )
+           ) AND EXISTS (
+               -- the signature itself is exactly as it was when the signing was audited
+               SELECT 1 FROM part11.audit_log a
+               WHERE a.table_name = s.table_name AND a.record_id = s.record_id
+                 AND a.action = 'SIGN' AND a.new_data = to_jsonb(s)
+           ))
     FROM part11.signature s
     JOIN part11.signature_meaning m ON m.code = s.meaning
     WHERE s.table_name = v_table AND s.record_id = p_record_id
@@ -236,3 +242,42 @@ $$;
 
 REVOKE ALL ON FUNCTION part11.record_signatures(regclass, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION part11.record_signatures(regclass, text) TO part11_app;
+
+-- ---------------------------------------------------------------------------
+-- Configuration changes are audited (CORE-AUD-008). Created after the seed rows above, so
+-- any later change to settings, meanings or exclusions needs an attributed user and a reason.
+-- ---------------------------------------------------------------------------
+CREATE FUNCTION part11.config_after_change() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER
+SET search_path = pg_catalog, part11, pg_temp
+AS $$
+DECLARE
+    v_old jsonb := CASE WHEN TG_OP = 'INSERT' THEN NULL ELSE to_jsonb(OLD) END;
+    v_new jsonb := CASE WHEN TG_OP = 'DELETE' THEN 'null'::jsonb ELSE to_jsonb(NEW) END;
+    v_row jsonb := coalesce(nullif(v_new, 'null'::jsonb), v_old);
+BEGIN
+    PERFORM part11.write_audit(
+        TG_TABLE_SCHEMA || '.' || TG_TABLE_NAME,
+        coalesce(v_row ->> 'key', v_row ->> 'code',
+                 (v_row ->> 'meaning') || '/' || (v_row ->> 'excluded_meaning')),
+        'CONFIG', 0, v_old, v_new
+    );
+    RETURN NULL;
+END
+$$;
+
+REVOKE ALL ON FUNCTION part11.config_after_change() FROM PUBLIC;
+
+CREATE TRIGGER setting_audit AFTER INSERT OR UPDATE OR DELETE ON part11.setting
+    FOR EACH ROW EXECUTE FUNCTION part11.config_after_change();
+CREATE TRIGGER signature_meaning_audit AFTER INSERT OR UPDATE OR DELETE ON part11.signature_meaning
+    FOR EACH ROW EXECUTE FUNCTION part11.config_after_change();
+CREATE TRIGGER signature_exclusion_audit AFTER INSERT OR UPDATE OR DELETE ON part11.signature_exclusion
+    FOR EACH ROW EXECUTE FUNCTION part11.config_after_change();
+
+CREATE TRIGGER setting_no_truncate BEFORE TRUNCATE ON part11.setting
+    FOR EACH STATEMENT EXECUTE FUNCTION part11.reject_audit_change();
+CREATE TRIGGER signature_meaning_no_truncate BEFORE TRUNCATE ON part11.signature_meaning
+    FOR EACH STATEMENT EXECUTE FUNCTION part11.reject_audit_change();
+CREATE TRIGGER signature_exclusion_no_truncate BEFORE TRUNCATE ON part11.signature_exclusion
+    FOR EACH STATEMENT EXECUTE FUNCTION part11.reject_audit_change();

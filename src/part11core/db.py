@@ -1,21 +1,21 @@
 """Database helpers for the Part 11 core.
 
 Every write to a regulated table must happen inside ``audited_transaction`` so that the
-database triggers can attribute the change to a user and record the reason for it.
+database controls can attribute the change to a user and record the reason for it.
 """
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib import resources
-from typing import Iterator
 
 import psycopg
+from psycopg.pq import TransactionStatus
 
-
-class AuditContextError(ValueError):
-    """Raised when a transaction is opened without a valid user attribution."""
+from part11core.errors import AuditContextError, MigrationIntegrityError
 
 
 @dataclass(frozen=True)
@@ -30,14 +30,13 @@ def audited_transaction(
 ) -> Iterator[psycopg.Connection]:
     """Open a transaction attributed to ``actor`` with an optional reason for change.
 
-    ``actor`` must be the authenticated user's stable identifier from the identity
-    provider (for example, the OIDC ``sub`` or UPN), never a display name typed by a user.
-    The settings are transaction-local, so they cannot leak into a later transaction on a
-    pooled connection.
+    ``actor`` must be the authenticated user's stable identifier from a validated token,
+    never a name typed by a user. The attribution is transaction-local, so it cannot leak
+    into a later transaction on a pooled connection.
     """
     if actor is None or not actor.strip():
         raise AuditContextError("an authenticated actor is required")
-    if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+    if conn.info.transaction_status != TransactionStatus.IDLE:
         # Nesting inside an open transaction would let the attribution outlive this block
         # and attach to later writes in the outer transaction.
         raise AuditContextError(
@@ -45,8 +44,10 @@ def audited_transaction(
         )
 
     with conn.transaction():
-        conn.execute("SELECT set_config('part11.actor', %s, true)", (actor.strip(),))
-        conn.execute("SELECT set_config('part11.reason', %s, true)", ((reason or "").strip(),))
+        conn.execute(
+            "SELECT set_config('part11.actor', %s, true), set_config('part11.reason', %s, true)",
+            (actor.strip(), (reason or "").strip()),
+        )
         yield conn
 
 
@@ -62,30 +63,52 @@ def audit_chain_head(conn: psycopg.Connection) -> tuple[int, str] | None:
     return (row[0], row[1]) if row else None
 
 
+def _migration_files() -> list[tuple[str, str]]:
+    """(name, sql) for every shipped migration, in apply order."""
+    folder = resources.files("part11core") / "migrations"
+    names = sorted(p.name for p in folder.iterdir() if p.name.endswith(".sql"))
+    return [(n, (folder / n).read_text(encoding="utf-8")) for n in names]
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def apply_migrations(conn: psycopg.Connection) -> list[str]:
-    """Apply any unapplied migrations in filename order. Run as the schema owner only.
+    """Apply unapplied migrations in order, as the schema owner only.
+
+    Each applied migration's SHA-256 is recorded. On every run, already-applied migrations
+    are checked against the shipped files, and any mismatch stops the run: the database
+    would otherwise be in a state that no validated version describes.
 
     Returns the names of the migrations applied in this call.
     """
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS public.part11_schema_migrations ("
-        " name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
-    )
-    conn.commit()
-    applied = {
-        r[0] for r in conn.execute("SELECT name FROM public.part11_schema_migrations").fetchall()
-    }
+    if conn.info.transaction_status != TransactionStatus.IDLE:
+        raise RuntimeError("apply_migrations needs a connection with no open transaction")
 
-    migration_dir = resources.files("part11core") / "migrations"
-    names = sorted(p.name for p in migration_dir.iterdir() if p.name.endswith(".sql"))
+    with conn.transaction():
+        conn.execute("CREATE SCHEMA IF NOT EXISTS part11")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS part11.schema_migration ("
+            " name text PRIMARY KEY, sha256 text NOT NULL,"
+            " applied_at timestamptz NOT NULL DEFAULT now())"
+        )
+        conn.execute("REVOKE ALL ON part11.schema_migration FROM PUBLIC")
+        applied = dict(conn.execute("SELECT name, sha256 FROM part11.schema_migration").fetchall())
 
     newly_applied: list[str] = []
-    for name in names:
+    for name, sql in _migration_files():
+        digest = _sha256(sql)
         if name in applied:
+            if applied[name] != digest:
+                raise MigrationIntegrityError(
+                    f"migration {name} differs from the version applied to this database"
+                )
             continue
-        sql = (migration_dir / name).read_text(encoding="utf-8")
         with conn.transaction():
             conn.execute(sql)
-            conn.execute("INSERT INTO public.part11_schema_migrations (name) VALUES (%s)", (name,))
+            conn.execute(
+                "INSERT INTO part11.schema_migration (name, sha256) VALUES (%s, %s)", (name, digest)
+            )
         newly_applied.append(name)
     return newly_applied

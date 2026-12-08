@@ -27,19 +27,14 @@ import psycopg
 from fastapi import Depends, HTTPException, Request, status
 
 from part11core.db import audited_transaction
-from part11core.signatures import (
-    DEFAULT_SIGNING_ROLES,
-    ReauthenticationRequired,
-    SignatureRejected,
-    sign_record,
-)
-from part11core.identity import (
+from part11core.errors import (
     AuthenticationError,
     AuthorizationError,
-    Principal,
-    TokenValidator,
-    require_role,
+    ReauthenticationRequired,
+    SignatureRejected,
 )
+from part11core.identity import Principal, TokenValidator, require_role
+from part11core.signatures import DEFAULT_SIGNING_ROLES, sign_record
 
 __all__ = ["Part11", "Principal"]
 

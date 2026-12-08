@@ -36,9 +36,17 @@ def principal(oid, roles, name="Jane Doe", username="jane.doe@client.example", a
     )
 
 
-REVIEWER = principal(REVIEWER_OID, ["EM.Reviewer"])
-APPROVER = principal(APPROVER_OID, ["EM.Approver"], name="Sam Lee", username="sam.lee@client.example")
-BOTH = principal(BOTH_OID, ["EM.Reviewer", "EM.Approver"], name="Pat Kim", username="pat.kim@client.example")
+# Built per call, so the 5-minute re-authentication window never depends on suite run time.
+def reviewer():
+    return principal(REVIEWER_OID, ["EM.Reviewer"])
+
+
+def approver():
+    return principal(APPROVER_OID, ["EM.Approver"], name="Sam Lee", username="sam.lee@client.example")
+
+
+def both():
+    return principal(BOTH_OID, ["EM.Reviewer", "EM.Approver"], name="Pat Kim", username="pat.kim@client.example")
 
 
 def new_record(conn, cfu=3):
@@ -59,7 +67,7 @@ def correct(conn, rid, cfu):
 @pytest.mark.req("CORE-SIG-001")
 def test_signature_records_signer_time_and_meaning_and_manifests_them(app_conn):
     rid = new_record(app_conn)
-    sign_record(app_conn, REVIEWER, TABLE, rid, 1, "REVIEWED", comment="Counts match plate")
+    sign_record(app_conn, reviewer(), TABLE, rid, 1, "REVIEWED", comment="Counts match plate")
     (sig,) = record_signatures(app_conn, TABLE, rid)
     assert (sig.signer_actor, sig.signer_name, sig.meaning, sig.record_version) == (
         REVIEWER_OID, "Jane Doe", "REVIEWED", 1
@@ -76,7 +84,7 @@ def test_signing_a_version_other_than_current_is_refused(app_conn):
     rid = new_record(app_conn)
     correct(app_conn, rid, 4)  # now version 2; the reviewer was shown version 1
     with pytest.raises(SignatureRejected, match="record changed since it was displayed"):
-        sign_record(app_conn, REVIEWER, TABLE, rid, 1, "REVIEWED")
+        sign_record(app_conn, reviewer(), TABLE, rid, 1, "REVIEWED")
 
 
 @pytest.mark.req("CORE-SIG-003")
@@ -105,7 +113,7 @@ def test_database_enforces_reauthentication_window_independently(app_conn, auth_
 @pytest.mark.req("CORE-SIG-004")
 def test_signature_stops_applying_once_record_changes(app_conn):
     rid = new_record(app_conn)
-    sign_record(app_conn, REVIEWER, TABLE, rid, 1, "REVIEWED")
+    sign_record(app_conn, reviewer(), TABLE, rid, 1, "REVIEWED")
     assert record_signatures(app_conn, TABLE, rid)[0].applies_to_current is True
     correct(app_conn, rid, 9)
     (sig,) = record_signatures(app_conn, TABLE, rid)
@@ -116,7 +124,7 @@ def test_signature_stops_applying_once_record_changes(app_conn):
 @pytest.mark.req("CORE-SIG-004", "CORE-SIG-005")
 def test_content_altered_behind_the_controls_invalidates_signature(app_conn, owner_conn):
     rid = new_record(app_conn)
-    sign_record(app_conn, REVIEWER, TABLE, rid, 1, "REVIEWED")
+    sign_record(app_conn, reviewer(), TABLE, rid, 1, "REVIEWED")
     with owner_conn.transaction():
         owner_conn.execute("SET LOCAL session_replication_role = replica")
         owner_conn.execute("UPDATE em_result SET cfu = 0 WHERE id = %s", (rid,))  # no version bump
@@ -127,7 +135,7 @@ def test_content_altered_behind_the_controls_invalidates_signature(app_conn, own
 @pytest.mark.req("CORE-SIG-005")
 def test_signature_cannot_be_transferred_to_another_record(app_conn, owner_conn):
     rid_a, rid_b = new_record(app_conn, cfu=1), new_record(app_conn, cfu=2)
-    sign_record(app_conn, REVIEWER, TABLE, rid_a, 1, "REVIEWED")
+    sign_record(app_conn, reviewer(), TABLE, rid_a, 1, "REVIEWED")
     with owner_conn.transaction():
         owner_conn.execute("SET LOCAL session_replication_role = replica")
         owner_conn.execute("UPDATE part11.signature SET record_id = %s", (rid_b,))
@@ -140,19 +148,19 @@ def test_signature_cannot_be_transferred_to_another_record(app_conn, owner_conn)
 @pytest.mark.req("CORE-SIG-006")
 def test_same_person_cannot_review_and_approve_same_version(app_conn):
     rid = new_record(app_conn)
-    sign_record(app_conn, BOTH, TABLE, rid, 1, "REVIEWED")
+    sign_record(app_conn, both(), TABLE, rid, 1, "REVIEWED")
     with pytest.raises(SignatureRejected, match="cannot sign a record version as both"):
-        sign_record(app_conn, BOTH, TABLE, rid, 1, "APPROVED")
-    sign_record(app_conn, APPROVER, TABLE, rid, 1, "APPROVED")
+        sign_record(app_conn, both(), TABLE, rid, 1, "APPROVED")
+    sign_record(app_conn, approver(), TABLE, rid, 1, "APPROVED")
     assert [s.meaning for s in record_signatures(app_conn, TABLE, rid)] == ["REVIEWED", "APPROVED"]
 
 
 @pytest.mark.req("CORE-SIG-006")
 def test_duplicate_signature_is_refused(app_conn):
     rid = new_record(app_conn)
-    sign_record(app_conn, REVIEWER, TABLE, rid, 1, "REVIEWED")
+    sign_record(app_conn, reviewer(), TABLE, rid, 1, "REVIEWED")
     with pytest.raises(SignatureRejected, match="already signed"):
-        sign_record(app_conn, REVIEWER, TABLE, rid, 1, "REVIEWED")
+        sign_record(app_conn, reviewer(), TABLE, rid, 1, "REVIEWED")
 
 
 @pytest.mark.req("CORE-SIG-007")
@@ -162,15 +170,15 @@ def test_signing_requires_the_role_for_that_meaning(app_conn):
     with pytest.raises(AuthorizationError):
         sign_record(app_conn, viewer, TABLE, rid, 1, "REVIEWED")
     with pytest.raises(AuthorizationError):
-        sign_record(app_conn, REVIEWER, TABLE, rid, 1, "APPROVED")
+        sign_record(app_conn, reviewer(), TABLE, rid, 1, "APPROVED")
     with pytest.raises(AuthorizationError, match="no role is configured"):
-        sign_record(app_conn, REVIEWER, TABLE, rid, 1, "WITNESSED")
+        sign_record(app_conn, reviewer(), TABLE, rid, 1, "WITNESSED")
 
 
 @pytest.mark.req("CORE-SIG-008")
 def test_signing_is_recorded_in_the_audit_trail(app_conn):
     rid = new_record(app_conn)
-    sig_id = sign_record(app_conn, REVIEWER, TABLE, rid, 1, "REVIEWED")
+    sig_id = sign_record(app_conn, reviewer(), TABLE, rid, 1, "REVIEWED")
     actor, action, reason, data = app_conn.execute(
         "SELECT actor, action, reason, new_data FROM part11.audit_log"
         " WHERE record_id = %s ORDER BY id DESC LIMIT 1",
@@ -194,7 +202,7 @@ def test_signing_is_recorded_in_the_audit_trail(app_conn):
 )
 def test_signatures_cannot_be_written_or_altered_directly(app_conn, statement):
     rid = new_record(app_conn)
-    sign_record(app_conn, REVIEWER, TABLE, rid, 1, "REVIEWED")
+    sign_record(app_conn, reviewer(), TABLE, rid, 1, "REVIEWED")
     with pytest.raises(psycopg.errors.InsufficientPrivilege):
         with app_conn.transaction():
             app_conn.execute(statement)
@@ -203,7 +211,7 @@ def test_signatures_cannot_be_written_or_altered_directly(app_conn, statement):
 @pytest.mark.req("CORE-SIG-008")
 def test_owner_cannot_alter_signatures_while_controls_active(app_conn, owner_conn):
     rid = new_record(app_conn)
-    sign_record(app_conn, REVIEWER, TABLE, rid, 1, "REVIEWED")
+    sign_record(app_conn, reviewer(), TABLE, rid, 1, "REVIEWED")
     with pytest.raises(psycopg.Error, match="append-only"):
         with owner_conn.transaction():
             owner_conn.execute("UPDATE part11.signature SET signer_name = 'Someone Else'")
@@ -215,8 +223,29 @@ def test_deleted_records_and_unknown_meanings_cannot_be_signed(app_conn):
     with audited_transaction(app_conn, "lab.tech@client.example", reason="entered in error"):
         app_conn.execute("UPDATE em_result SET is_deleted = true WHERE id = %s", (rid,))
     with pytest.raises(SignatureRejected, match="deleted record cannot be signed"):
-        sign_record(app_conn, REVIEWER, TABLE, rid, 2, "REVIEWED")
+        sign_record(app_conn, reviewer(), TABLE, rid, 2, "REVIEWED")
 
     rid2 = new_record(app_conn)
     with pytest.raises(SignatureRejected, match="not a configured signature meaning"):
-        sign_record(app_conn, REVIEWER, TABLE, rid2, 1, "WITNESSED", signing_roles={"WITNESSED": ("Reviewer",)})
+        sign_record(app_conn, reviewer(), TABLE, rid2, 1, "WITNESSED", signing_roles={"WITNESSED": ("Reviewer",)})
+
+
+@pytest.mark.req("CORE-SIG-005")
+def test_altered_signature_details_fail_verification(app_conn, owner_conn):
+    rid = new_record(app_conn)
+    sign_record(app_conn, reviewer(), TABLE, rid, 1, "REVIEWED")
+    with owner_conn.transaction():
+        owner_conn.execute("SET LOCAL session_replication_role = replica")
+        owner_conn.execute("UPDATE part11.signature SET signer_name = 'Someone Else'")
+    (sig,) = record_signatures(app_conn, TABLE, rid)
+    assert sig.verified is False
+
+
+@pytest.mark.req("CORE-SIG-001")
+def test_signing_requires_a_printed_name_in_the_token(app_conn):
+    rid = new_record(app_conn)
+    nameless = validator().validate(
+        make_token(oid=REVIEWER_OID, roles=["EM.Reviewer"], name=None, auth_time=int(time.time()))
+    )
+    with pytest.raises(SignatureRejected, match="printed name"):
+        sign_record(app_conn, nameless, TABLE, rid, 1, "REVIEWED")

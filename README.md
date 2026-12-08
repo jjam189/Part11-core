@@ -43,10 +43,12 @@ whether it still applies to the record's current content.
 ## Entra ID setup per client
 
 1. Register the API as an app in the client's tenant and set its Application ID URI (the
-   token audience).
+   token audience). Roles must be mapped explicitly; an empty role map grants nothing.
 2. Define App Roles (for example `EM.Viewer`, `EM.Reviewer`, `EM.Approver`) and assign users
    or groups to them.
-3. Add the optional claim `auth_time` to access tokens, which electronic signatures need.
+3. Add the optional claims `auth_time` and `name` to access tokens. Electronic signatures need
+   both: the login time for re-authentication and the printed name for the manifestation.
+   Set `requestedAccessTokenVersion` to 2 in the app manifest so tokens use the v2 issuer.
 4. Configure the deployment:
 
 ```python
