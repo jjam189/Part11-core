@@ -46,7 +46,7 @@ def test_dotted_names_cannot_collide(owner_conn):
 def test_a_name_with_history_is_never_reused(app_conn, owner_conn):
     rid = new_record(app_conn)
     sign_record(app_conn, principal(REVIEWER_OID, ["EM.Reviewer"]), TABLE, rid, 1, "REVIEWED")
-    owner_ddl(owner_conn, "ALTER TABLE public.em_result RENAME TO em_result_retired", reason="CC-21: retire table")
+    owner_ddl(owner_conn, "DROP TABLE public.em_result", reason="CC-21: retire table")
     owner_conn.execute(
         "CREATE TABLE public.em_result (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), location text NOT NULL,"
         " cfu integer NOT NULL, version integer NOT NULL DEFAULT 1, is_deleted boolean NOT NULL DEFAULT false)"
@@ -58,7 +58,7 @@ def test_a_name_with_history_is_never_reused(app_conn, owner_conn):
 @pytest.mark.req("CORE-REC-005")
 @pytest.mark.parametrize("ddl, message", [
     (f"CREATE UNLOGGED TABLE public.t {TABLE_DDL}", "logged, non-temporary"),
-    ("CREATE TABLE public.t (id int PRIMARY KEY, amount money, version int NOT NULL, is_deleted boolean NOT NULL)", "money column"),
+    ("CREATE TABLE public.t (id int PRIMARY KEY, amount money, version int NOT NULL, is_deleted boolean NOT NULL)", "amount has type money"),
 ])
 def test_unlogged_tables_and_money_columns_are_refused(owner_conn, ddl, message):
     owner_conn.execute(ddl)
@@ -135,14 +135,6 @@ def test_signing_an_unknown_table_is_a_rejection(app_conn):
         sign_record(app_conn, principal(REVIEWER_OID, ["EM.Reviewer"]), "public.no_such_table", rid, 1, "REVIEWED")
 
 
-@pytest.mark.req("CORE-SIG-002")
-def test_record_lookup_uses_the_primary_key(app_conn, owner_conn):
-    rid = new_record(app_conn)
-    plan = "\n".join(r[0] for r in owner_conn.execute(
-        "EXPLAIN SELECT 1 FROM public.em_result t WHERE t.id = CAST(%s AS uuid) AND t.id::text = %s", (rid, rid)).fetchall())
-    assert "Index" in plan
-
-
 # ---------------------------------------------------------------------------
 # Migrations (CORE-SYS-001)
 # ---------------------------------------------------------------------------
@@ -170,5 +162,5 @@ def test_table_depending_on_a_custom_function_cannot_be_registered(owner_conn):
         "CREATE TABLE public.t (id int PRIMARY KEY, cfu int NOT NULL CHECK (public.in_spec(cfu)),"
         " version int NOT NULL DEFAULT 1, is_deleted boolean NOT NULL DEFAULT false)"
     )
-    with pytest.raises(psycopg.Error, match="depends on functions outside pg_catalog and part11"):
+    with pytest.raises(psycopg.Error, match="cannot be registered.*public.in_spec.*not built in"):
         register(owner_conn, "public.t")

@@ -111,7 +111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("a DSN is required (--dsn or PART11_DSN)")
     try:
         check_dsn_security(args.dsn)
-    except ValueError as exc:  # a refused connection is a check that could not run: exit 2
+    except (ValueError, psycopg.Error) as exc:  # a refused connection is a check that could not run: exit 2
         print(json.dumps({"ok": False, "error": f"refused: {exc}"}, indent=2))
         return 2
 

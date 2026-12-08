@@ -1,5 +1,68 @@
 # Changelog
 
+## 0.8.0 (red-team round 4)
+
+Round 4 attacked 0.7.0 from five angles: the application role and API, superuser detection,
+regressions in the 0.7.0 code, concurrency and failure modes, and a fresh FDA documentation
+audit. A non-superuser schema owner was tested directly. Every confirmed finding was
+reproduced before it was fixed, has a regression test (tests/test_round4_regressions.py,
+tests/test_nonsuperuser_owner.py), and the round-4 attack suites were rerun against the fixes.
+Every attack now fails except four whose behaviour is documented rather than changed:
+upgrading from 0.6.0 (no longer supported), the deadlock between a two-table schema change and
+a writer, how long a rebaseline holds the chain lock, and the 60-second clock allowance on a
+token's authentication time. Database fixes ship as migration 008.
+
+The main change is narrower scope. Most findings came from features that could not be fully
+controlled, so a regulated table now accepts only what can be audited exactly and changed only
+under change control (README, "Regulated-table rules").
+
+| Severity | Source | Finding | Fix |
+| --- | --- | --- | --- |
+| High | Superuser | The structural baseline was read from an unchained registry column: a superuser could drop a CHECK, move the baseline, and leave every check clean. | The baseline comes only from hash-chained registration, baseline and DDL entries; 0.8.0 baselines every registered table in the chain. |
+| High | FDA audit | EXECUTE grants on core functions to roles other than PUBLIC (for example `write_audit` to the application role) went unreported. | Function, table, column, schema and default privileges checked against an allowlist, plus the attributes of roles holding `part11_app`. |
+| High | Regressions | Quoted registered names (mixed case, reserved words, spaces) raised a permanent false "renamed" alarm. | Names compared in quoted form. |
+| Medium | Superuser | Column-level grants on regulated and core tables went unreported. | Included in the privilege allowlist. |
+| Medium | Application | Array and json columns recorded some value changes as no change; the review screen rounded numbers. | Only exactly recordable types are accepted; audited JSON is compared as text and reviewed with exact decimals. |
+| Medium | Application, FDA audit | `PGSERVICE` bypassed the TLS requirement before the post-connect check could run. | Refused before connecting, with malformed connection strings. |
+| Medium | FDA audit | Domain changes escaped change control. | Domains, enums and other user-defined types are refused on regulated tables. |
+| Medium | Found while fixing | A custom operator, a non-built-in collation, a function a superuser created in pg_catalog, or a built-in that runs arbitrary SQL (`query_to_xml`) or changes the session (`set_config`) could hide code in a constraint or default. | Expressions are read from their parsed trees and may use only built-in, non-volatile objects (with a short list of value generators). |
+| Medium | Regressions, concurrency | An attributed configuration key rename left a permanent false alarm. | Key renames refused (P1304); delete and re-add instead. |
+| Medium | Regressions | `CREATE`/`DROP INDEX CONCURRENTLY` could never be attributed and left half-built or half-dropped indexes. | Refused before they start (P1305), by a third event trigger. |
+| Medium | Regressions | After an approved change of the id column's type, open sessions failed every write. | Triggers read the record ID without typed references. |
+| Medium | Concurrency | Registration checked the table before locking it, so a concurrent change could register a table without a primary key. | Lock first, then check. |
+| Medium | Concurrency | An index named with " ON " could be dropped without attribution. | Exact name match. |
+| Medium | Concurrency | Signing read the re-authentication window before its locks, so a tightened window committed while it waited did not apply. | All configurable rules are read after the locks. |
+| Medium | Concurrency | Verification waiting on an approved table rewrite reported every record as deleted, and attributed DDL mid-check raised false structure alarms. | Verification locks each table, reads it with a fresh snapshot, and runs only in READ COMMITTED (P1401). |
+| Medium | Superuser (reassessed) | A precision change (0.10 to 0.100) behind the controls passed reconciliation, because jsonb treats the values as equal. | All audited JSON comparisons use exact text. |
+| Medium | Regressions | 0.6.0 databases with a re-registered name could not upgrade, contradicting the upgrade claim. | Upgrade support now starts at 0.7.0, with a retained upgrade test. |
+| Medium | FDA audit | "Tested with a non-superuser owner" and "0.6.0 upgrades cleanly" had no retained tests. | tests/test_nonsuperuser_owner.py and an upgrade test from 0.7.0. |
+| Low | Concurrency | Bulk writes in one transaction cost O(N²) (12,000 rows took 7.7 s). | The chain position is read directly within a transaction: 16,000 rows take 4.2 s, linearly. |
+| Low | Concurrency | `COMMIT` or `ROLLBACK` sent as SQL inside an audited block was reported as success. | Reported as an error. |
+| Low | Concurrency | Rows committed while registration waited could never be reconciled. | Tables must be empty when registered. |
+| Low | Concurrency | Audited writes that hit a deadlock or serialization failure surfaced as server errors. | 503 with Retry-After, as for signing. |
+| Low | Application | NUL or unpaired surrogates in signature fields caused server errors; bidirectional and line-separator characters were accepted. | One definition of unsafe text, the same in Python and the database, applied to attributions, reasons, record IDs and signature fields. |
+| Low | Regressions | Text IDs over 256 characters could be written but never signed. | Record IDs limited to 256 safe characters at write time (P1109). |
+| Low | Regressions | The README usage example failed; the CLI crashed on a malformed DSN. | Example fixed and executed by a test; exit 2. |
+| Low | FDA audit | Reason and actor limits raised raw constraint errors (23514), contradicting "every control refuses with P1xxx". | P1101 and P1110 raised first; table constraints are a backstop. |
+| Low | FDA audit | Trace provenance never recorded a clean tree; dependency versions were missing. | Fixed, and dependency versions recorded. |
+| Low | FDA audit | Wording overstated or misstated behaviour: the re-authentication window, authentication time versus issue time, the WWW-Authenticate example, `verify_deployment` coverage, matrix statuses (11.70 was marked Implemented). | Corrected; matrix status key defines every status used; 11.70 is Partial. |
+| Low | FDA audit | Eight requirement phrases had no test; three tests were weaker than their tags. | Tests added; the primary-key test now uses PostgreSQL's scan counters; isolation tests require the serialization error. |
+| Observation | Application | Unknown JWT key IDs made the service refetch the identity provider's key set on every request. | At most one refetch per 60 seconds. |
+
+Documented limits confirmed in this round, not changed: the schema owner can still write a
+consistent signature with ordinary writes (now characterized by a test); a schema change
+touching two regulated tables can deadlock with a writer, which PostgreSQL resolves within
+about a second; a rebaseline holds the global chain lock for its whole run.
+
+Behaviour changes: regulated tables can no longer be renamed (refused even when attributed);
+registration needs an empty table; the types and expressions above are refused; the
+application role must have USAGE on schemas holding regulated tables; verification runs only
+in READ COMMITTED.
+
+Upgrade path: databases at 0.7.0 upgrade to 0.8.0. A table whose structure already differed
+from its audited state at upgrade keeps being reported until an attributed change records its
+structure.
+
 ## 0.7.0 (red-team round 3)
 
 Round 3 attacked 0.6.0 from five angles: the application role and API, superuser detection,

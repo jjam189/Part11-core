@@ -57,9 +57,15 @@ def check_dsn_security(dsn: str) -> None:
     Unix sockets and loopback addresses are allowed without TLS; any other host must use
     sslmode require, verify-ca or verify-full (verify-full recommended in production).
     """
-    params = psycopg.conninfo.conninfo_to_dict(dsn)
-    if "service" in params:
-        raise ValueError("service= connections cannot be checked before connecting; give host and sslmode explicitly")
+    try:
+        params = psycopg.conninfo.conninfo_to_dict(dsn)
+    except psycopg.Error as exc:
+        raise ValueError(f"the connection string is malformed: {exc}") from None
+    if "service" in params or os.environ.get("PGSERVICE"):
+        # A service file can name any host and sslmode; it cannot be checked before connecting,
+        # and the password would already have been sent by the time the TLS check runs.
+        raise ValueError("service connections (service= or PGSERVICE) cannot be checked before"
+                         " connecting; give host and sslmode explicitly")
     targets = [h for key in ("host", "hostaddr") for h in str(params.get(key, "")).split(",") if h]
     targets += [h for env in ("PGHOST", "PGHOSTADDR") for h in os.environ.get(env, "").split(",") if h]
     remote = [h for h in targets if not h.startswith("/") and h not in _LOCAL_HOSTS]
@@ -136,10 +142,20 @@ class Part11:
 
     @contextmanager
     def audited(self, user: Principal, reason: str | None = None) -> Iterator[psycopg.Connection]:
-        """Open a connection and a transaction attributed to the authenticated user."""
-        with connect(self.dsn) as conn:
-            with audited_transaction(conn, actor=user.actor, reason=reason):
-                yield conn
+        """Open a connection and a transaction attributed to the authenticated user.
+
+        A serialization failure or deadlock (a concurrent change control, for example) becomes
+        503 with Retry-After, so the client retries instead of seeing a server error.
+        """
+        try:
+            with connect(self.dsn) as conn:
+                with audited_transaction(conn, actor=user.actor, reason=reason):
+                    yield conn
+        except (psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected):
+            security_log.info("write conflicted with a concurrent change, retry advised: actor=%r", user.actor)
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                                "the change conflicted with a concurrent change; retry",
+                                headers={"Retry-After": "1"}) from None
 
     def sign(
         self,

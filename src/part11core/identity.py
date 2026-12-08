@@ -14,6 +14,9 @@ Entra ID setup, per client:
 
 from __future__ import annotations
 
+import threading
+import time
+
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -102,10 +105,42 @@ SigningKeyResolver = Callable[[str], Any]
 """Given a raw JWT, return the public key that should verify it."""
 
 
-def jwks_key_resolver(jwks_url: str) -> SigningKeyResolver:
-    """Resolve signing keys from the identity provider's published JWKS, with caching."""
-    client = jwt.PyJWKClient(jwks_url, cache_keys=True, lifespan=3600)
-    return lambda token: client.get_signing_key_from_jwt(token).key
+JWKS_MIN_REFRESH_SECONDS = 60
+
+
+def jwks_key_resolver(jwks_url: str, min_refresh_seconds: float = JWKS_MIN_REFRESH_SECONDS) -> SigningKeyResolver:
+    """Resolve signing keys from the identity provider's published JWKS (CORE-IAM-002).
+
+    The key set is cached. A token naming an unknown key ID triggers at most one refetch per
+    ``min_refresh_seconds`` (key rotation); otherwise it is refused without a network call, so
+    unauthenticated callers cannot make the service hammer the identity provider.
+    """
+    client = jwt.PyJWKClient(jwks_url, cache_keys=False, cache_jwk_set=True, lifespan=3600)
+    lock = threading.Lock()
+    last_refresh = [float("-inf")]
+
+    def find(kid: str | None, refresh: bool):
+        for key in client.get_signing_keys(refresh=refresh):
+            if key.key_id == kid:
+                return key.key
+        return None
+
+    def resolve(token: str):
+        kid = jwt.get_unverified_header(token).get("kid")
+        key = find(kid, refresh=False)
+        if key is not None:
+            return key
+        with lock:
+            now = time.monotonic()
+            if now - last_refresh[0] < min_refresh_seconds:
+                raise AuthenticationError("token is signed with an unknown key")
+            last_refresh[0] = now
+        key = find(kid, refresh=True)
+        if key is None:
+            raise AuthenticationError("token is signed with an unknown key")
+        return key
+
+    return resolve
 
 
 class TokenValidator:

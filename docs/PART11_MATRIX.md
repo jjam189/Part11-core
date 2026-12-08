@@ -1,4 +1,4 @@
-# 21 CFR Part 11 Compliance Matrix (part11-core 0.7.0, draft)
+# 21 CFR Part 11 Compliance Matrix (part11-core 0.8.0, draft)
 
 This matrix maps each Part 11 requirement to how part11-core addresses it, the requirement
 IDs and tests that provide evidence, and what remains. It describes software controls only.
@@ -8,11 +8,17 @@ procedures.
 
 Status key:
 
-- **Implemented**: met by software controls in this version, with automated test evidence.
+- **Implemented**: met by software controls in this version, with automated test evidence,
+  and nothing outside the client's ordinary validation remains.
+- **Implemented (software)**: the software part is met as above; the client's part is listed
+  under Remaining and is verified in client validation.
 - **Partial**: partly met in this version; the remainder is listed.
 - **Planned**: a later build increment (see README build order).
 - **Client**: a procedural or configuration obligation of the regulated company, outside the
   software.
+- **Client module**: an obligation of the client-specific module built on the core, validated
+  with that module.
+- **Client / Planned**: partly a client obligation and partly a later build increment.
 - **N/A**: not applicable under the stated assumptions.
 
 Assumption: each deployment runs in the client's own cloud environment, with access
@@ -22,10 +28,10 @@ controlled by the client. It is therefore a **closed system** under 11.3(b)(4).
 
 | Clause | Requirement (summary) | Status | How it is addressed | Evidence | Remaining |
 | --- | --- | --- | --- | --- | --- |
-| 11.10(a) | Validation; ability to discern invalid or altered records | Partial | Altered records are discernible through the hash-chained audit trail, independent recomputation, external anchors, reconciliation of live data with the audit trail, signature verification, control checks and the function manifest. Requirements are traced to automated tests. | CORE-AUD-006, CORE-AUD-009, CORE-AUD-011, CORE-AUD-012, CORE-SIG-004, CORE-SIG-005, CORE-SYS-003, CORE-SYS-006, CORE-SYS-009; `pytest --trace-out` | Formal validation per client: risk assessment, installation and operational qualification, and the client's acceptance. |
+| 11.10(a) | Validation; ability to discern invalid or altered records | Partial | Altered records are discernible through the hash-chained audit trail, independent recomputation, external anchors, exact reconciliation of live data with the audit trail, signature verification, control checks and the function manifest. Regulated tables accept only types and expressions that can be audited exactly. Requirements are traced to automated tests, and every round of adversarial testing is recorded in CHANGELOG with its regression tests. | CORE-AUD-006, CORE-AUD-009, CORE-AUD-011, CORE-AUD-012, CORE-REC-005, CORE-SIG-004, CORE-SIG-005, CORE-SYS-003, CORE-SYS-006, CORE-SYS-009; `pytest --trace-out` | Formal validation per client: risk assessment, installation and operational qualification, and the client's acceptance. |
 | 11.10(b) | Accurate and complete copies, human-readable and electronic | Partial | `record_history` returns a record's complete audit history and signatures in structured form. | CORE-AUD-010 | PDF and CSV exports (increment 5). |
 | 11.10(c) | Protection of records throughout the retention period | Partial | No hard deletes; append-only audit trail and signatures; controls fire in every session mode. | CORE-REC-001, CORE-REC-004, CORE-AUD-004, CORE-SIG-008, CORE-SYS-003, CORE-SYS-005 | Backups by physical backup and point-in-time recovery, tested restores and retention configuration (increment 6); logical restore procedure (planned); client retention policy. |
-| 11.10(d) | Limit system access to authorized individuals | Partial | Every request needs a valid delegated access token from the client's identity provider; roles come only from an explicit mapping; the application database role has least privilege. | CORE-IAM-001, CORE-IAM-002, CORE-IAM-004, CORE-IAM-006, CORE-SYS-002, CORE-SYS-005, CORE-SYS-007 | Session inactivity locking in client front ends; client: user provisioning, deprovisioning and periodic access reviews. |
+| 11.10(d) | Limit system access to authorized individuals | Partial | Every request needs a valid delegated access token from the client's identity provider; roles come only from an explicit mapping; the application database role has least privilege. | CORE-IAM-001, CORE-IAM-002, CORE-IAM-004, CORE-IAM-006, CORE-SYS-002, CORE-SYS-003, CORE-SYS-005, CORE-SYS-007 | Session inactivity locking in client front ends; client: user provisioning, deprovisioning and periodic access reviews. |
 | 11.10(e) | Secure, computer-generated, time-stamped audit trail; changes do not obscure prior information; retained and available for review | Partial | Database-enforced audit entries with user, server time, action, reason, and old and new values; append-only; versioned records; review function. | CORE-AUD-001 to CORE-AUD-012, CORE-REC-002, CORE-REC-003, CORE-REC-006, CORE-SYS-008 | Exports (increment 5); retention operations (increment 6). |
 | 11.10(f) | Operational checks to enforce permitted sequencing | Partial | Signatures bind to the version shown; separation of duties between meanings; deleted records cannot change or be signed. | CORE-SIG-002, CORE-SIG-006, CORE-REC-003, CORE-SIG-009 | Configurable workflow engine (increment 4). |
 | 11.10(g) | Authority checks | Implemented (software) | Role required per action and per signature meaning; database privileges restrict what the application can do. | CORE-IAM-004, CORE-SIG-007, CORE-SYS-002, CORE-SYS-003 | Client: role assignment procedures. |
@@ -41,11 +47,11 @@ controlled by the client. It is therefore a **closed system** under 11.3(b)(4).
 | --- | --- | --- | --- | --- | --- |
 | 11.50(a) | Signed records show printed name, date and time, and meaning | Implemented | Each signature stores the printed name from the token, username, server timestamp and meaning; signing is refused without a printed name. | CORE-SIG-001 | None in software. |
 | 11.50(b) | Those items are under the same controls as records and appear in human-readable form | Partial | Signatures are append-only and audited; `manifestation()` renders the human-readable form. | CORE-SIG-001, CORE-SIG-008 | Inclusion in PDF exports and screens (increment 5 and client modules). |
-| 11.70 | Signatures linked to records so they cannot be excised, copied or transferred | Implemented | SHA-256 content hash of the exact signed version; verification against the audited record content and the audited signature itself. | CORE-SIG-004, CORE-SIG-005, CORE-SIG-011, CORE-AUD-011 | None in software beyond the schema owner trust boundary (REQUIREMENTS.md, Known limits). |
+| 11.70 | Signatures linked to records so they cannot be excised, copied or transferred | Partial | SHA-256 content hash of the exact signed version; verification against the audited record content and the audited signature itself, compared as exact text. | CORE-SIG-004, CORE-SIG-005, CORE-SIG-011, CORE-AUD-011 | A signature written by the schema owner with ordinary writes cannot be detected inside the database (REQUIREMENTS.md, Known limits); it is detected only by database audit logging shipped to storage the administrators cannot change, which is part of the deployment (increment 6) and is verified in client validation. |
 | 11.100(a) | Each signature unique to one individual, never reused or reassigned | Partial | Signer identified by the identity provider's immutable directory object ID. | CORE-IAM-003 | Client: no shared accounts; identity provider configuration. |
 | 11.100(b) | Verify identity before establishing a signature | Client | Not a software control. | None | Client identity verification at account issuance. |
 | 11.100(c) | Certification to FDA that signatures are legally binding | Client | Not a software control. | None | Client letter to FDA before use. |
-| 11.200(a)(1) | Two distinct identification components; series and non-continuous signing rules | Implemented (software), with client configuration | Every signature requires its own fresh interactive authentication at the identity provider, within 5 minutes and never reused. This is stricter than 11.200(a)(1)(i). | CORE-SIG-003, CORE-SIG-010 | Client: identity provider requires credential entry on `prompt=login`; front end forces re-authentication before signing (verified in client validation). |
+| 11.200(a)(1) | Two distinct identification components; series and non-continuous signing rules | Implemented (software), with client configuration | Every signature requires its own fresh interactive authentication at the identity provider, within 300 seconds by default (360 seconds with the clock allowance), and never reused. This is stricter than 11.200(a)(1)(i). | CORE-SIG-003, CORE-SIG-010 | Client: identity provider requires credential entry on `prompt=login`; front end forces re-authentication before signing (verified in client validation). |
 | 11.200(a)(2) | Used only by genuine owners | Client | Not a software control. | None | Client policy and identity provider controls. |
 | 11.200(a)(3) | Misuse requires collaboration of two or more people | Client | Not a software control. | None | Client identity provider administration (for example, no single administrator can reset and use a credential unobserved). |
 | 11.200(b) | Biometric signatures | N/A | Not used unless the client's identity provider is configured for biometrics. | None | Reassess if biometrics are used. |
@@ -68,7 +74,7 @@ controlled by the client. It is therefore a **closed system** under 11.3(b)(4).
 | Legible | `record_history` presents field-level changes in readable form (CORE-AUD-010); exports planned. |
 | Contemporaneous | Timestamps come from the database server clock at the moment of change (CORE-AUD-007). Server time synchronization is part of the deployment. |
 | Original | Prior values are preserved in the audit trail; records are versioned and never hard-deleted (CORE-AUD-001, CORE-REC-001). |
-| Accurate | Database constraints, version checks on signing, reconciliation of live data with the audit trail, and tamper detection (CORE-SIG-002, CORE-AUD-006, CORE-AUD-011). |
+| Accurate | Database constraints, version checks on signing, exact (text) reconciliation of live data with the audit trail, column types that are recorded without loss, and tamper detection (CORE-SIG-002, CORE-AUD-006, CORE-AUD-011, CORE-REC-005). |
 | Complete | Every regulated write is audited by triggers that fire in every session mode (CORE-AUD-001, CORE-SYS-003). |
 | Consistent | Gapless, hash-chained sequence of entries; verification results independent of session settings (CORE-AUD-006, CORE-SIG-011). |
 | Enduring | Append-only storage; backups and retention in deployment (increment 6). |

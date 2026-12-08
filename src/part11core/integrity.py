@@ -173,4 +173,40 @@ def schema_snapshot(conn: psycopg.Connection) -> str:
     for name, definition in conn.execute(_FUNCTION_SQL).fetchall():
         if not name.startswith("function "):
             out.append(f"-- {name}: {definition}")
+    out.append("")
+    out.append("-- Indexes that are not part of a constraint")
+    for (definition,) in conn.execute(_SNAPSHOT_INDEXES_SQL).fetchall():
+        out.append(definition + ";")
+    out.append("")
+    out.append("-- Privileges held by roles other than the owner (PUBLIC included)")
+    for line in conn.execute(_SNAPSHOT_GRANTS_SQL).fetchall():
+        out.append(line[0])
     return "\n".join(out) + "\n"
+
+
+_SNAPSHOT_INDEXES_SQL = """
+SELECT pg_get_indexdef(i.indexrelid)
+FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
+WHERE c.relnamespace = 'part11'::regnamespace
+  AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid)
+ORDER BY 1
+"""
+
+_SNAPSHOT_GRANTS_SQL = """
+SELECT format('-- %s on %s %s to %s', a.privilege_type, o.kind, o.name,
+              CASE WHEN a.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END)
+FROM (
+    SELECT 'table' AS kind, 'part11.' || c.relname AS name, c.relowner AS owner,
+           coalesce(c.relacl, acldefault('r', c.relowner)) AS acl
+    FROM pg_class c WHERE c.relnamespace = 'part11'::regnamespace AND c.relkind = 'r'
+    UNION ALL
+    SELECT 'function', p.oid::regprocedure::text, p.proowner,
+           coalesce(p.proacl, acldefault('f', p.proowner))
+    FROM pg_proc p WHERE p.pronamespace = 'part11'::regnamespace
+    UNION ALL
+    SELECT 'schema', n.nspname::text, n.nspowner, coalesce(n.nspacl, acldefault('n', n.nspowner))
+    FROM pg_namespace n WHERE n.nspname = 'part11'
+) o CROSS JOIN LATERAL aclexplode(o.acl) a
+WHERE a.grantee <> o.owner
+ORDER BY o.kind, o.name, a.privilege_type
+"""

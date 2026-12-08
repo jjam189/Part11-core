@@ -137,8 +137,10 @@ def test_concurrent_writers_keep_the_chain_intact(database, app_conn):
 
 
 @pytest.mark.req("CORE-AUD-006")
-def test_repeatable_read_writers_cannot_fork_the_chain(database, app_conn):
-    """Under REPEATABLE READ, a writer with a stale snapshot must fail, never fork the chain."""
+@pytest.mark.parametrize("level", ["REPEATABLE_READ", "SERIALIZABLE"])
+def test_repeatable_read_writers_cannot_fork_the_chain(database, app_conn, level):
+    """Under REPEATABLE READ or SERIALIZABLE, a writer whose snapshot predates another writer's
+    commit must fail with a serialization error (never fork the chain or commit)."""
     import threading
 
     import psycopg
@@ -150,7 +152,7 @@ def test_repeatable_read_writers_cannot_fork_the_chain(database, app_conn):
     first = psycopg.connect(dsn)
     second = psycopg.connect(dsn)
     for c in (first, second):
-        c.isolation_level = IsolationLevel.REPEATABLE_READ
+        c.isolation_level = getattr(IsolationLevel, level)
 
     outcome: dict[str, object] = {}
     second_started = threading.Event()
@@ -180,7 +182,7 @@ def test_repeatable_read_writers_cannot_fork_the_chain(database, app_conn):
         first.close()
         second.close()
 
-    assert outcome["result"] in ("committed", "serialization_failure"), outcome
+    assert outcome["result"] == "serialization_failure", outcome
     assert verify_audit_chain(app_conn) == []
 
 

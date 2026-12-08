@@ -111,7 +111,7 @@ def bypass_controls(owner_conn, tables, sql, params=None):
         _set_event_triggers(owner_conn, "ENABLE ALWAYS")
 
 
-EVENT_TRIGGERS = ("part11_ddl_change_control", "part11_ddl_drop_control")
+EVENT_TRIGGERS = ("part11_ddl_start_control", "part11_ddl_change_control", "part11_ddl_drop_control")
 DBA = "dba@client.example"
 
 

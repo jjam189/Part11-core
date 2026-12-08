@@ -66,13 +66,14 @@ def test_control_characters_are_refused(app_conn, actor, reason):
 
 @pytest.mark.req("CORE-AUD-003")
 def test_control_characters_are_refused_by_database_directly(app_conn):
-    with pytest.raises(psycopg.errors.CheckViolation):
+    with pytest.raises(psycopg.Error) as caught:
         with app_conn.transaction():
             app_conn.execute(
                 "SELECT set_config('part11.actor', E'bob\\x1fadmin', true),"
                 " set_config('part11.txid', txid_current()::text, true)"
             )
             app_conn.execute("INSERT INTO em_result (location, cfu) VALUES ('Room 1', 1)")
+    assert caught.value.sqlstate == "P1101"  # a control refusal, not a raw constraint error
 
 
 # ---------------------------------------------------------------------------
@@ -100,17 +101,19 @@ def test_inheritance_is_refused_at_registration(owner_conn):
 
 
 @pytest.mark.req("CORE-REC-006")
-def test_renamed_table_keeps_history_and_signatures(app_conn, owner_conn):
+def test_regulated_table_cannot_be_renamed_even_when_attributed(app_conn, owner_conn):
+    """The registered name is permanent: an attributed rename is refused, so history and
+    signatures always resolve under one name; a rename made behind change control is reported."""
     rid = new_record(app_conn)
     sign_record(app_conn, principal(REVIEWER_OID, ["EM.Reviewer"]), TABLE, rid, 1, "REVIEWED")
-    owner_ddl(owner_conn, "ALTER TABLE public.em_result RENAME TO em_result_v2")
-    with audited_transaction(app_conn, TECH, reason="Plate re-read after rename"):
-        app_conn.execute("UPDATE em_result_v2 SET cfu = 8 WHERE id = %s", (rid,))
-    history = record_history(app_conn, "public.em_result_v2", rid)
-    assert [e.action for e in history] == ["INSERT", "SIGN", "UPDATE"]
-    (sig,) = record_signatures(app_conn, "public.em_result_v2", rid)
-    assert sig.verified is True and sig.applies_to_current is False
-    assert any("renamed" in p.problem for p in verify_controls(app_conn))
+    with pytest.raises(psycopg.Error, match="cannot be renamed"):
+        owner_ddl(owner_conn, "ALTER TABLE public.em_result RENAME TO em_result_v2")
+    owner_conn.execute("CREATE SCHEMA archive")
+    with pytest.raises(psycopg.Error, match="cannot be renamed"):
+        owner_ddl(owner_conn, "ALTER TABLE public.em_result SET SCHEMA archive")  # moves too
+    assert [e.action for e in record_history(app_conn, TABLE, rid)] == ["INSERT", "SIGN"]
+    superuser_attack(owner_conn, "ALTER TABLE public.em_result RENAME TO em_result_v2")
+    assert any("renamed to public.em_result_v2" in p.problem for p in verify_controls(app_conn))
 
 
 # ---------------------------------------------------------------------------
@@ -169,14 +172,14 @@ def test_signatures_cannot_be_inserted_outside_sign_record_even_by_owner(app_con
 
 @pytest.mark.req("CORE-SIG-011")
 def test_verification_does_not_depend_on_reader_session_settings(database, app_conn, owner_conn):
-    owner_ddl(owner_conn, "ALTER TABLE public.em_result ADD COLUMN read_at timestamptz, ADD COLUMN ratio float8")
+    owner_ddl(owner_conn, "ALTER TABLE public.em_result ADD COLUMN read_at timestamptz, ADD COLUMN ratio numeric")
     with audited_transaction(owner_conn, ADMIN, reason="CC-7: add read time and ratio"):
         rebaseline_table(owner_conn, TABLE)
     with psycopg.connect(app_dsn(database), autocommit=True) as writer:
         writer.execute("SET TimeZone = 'Pacific/Auckland'")
         with audited_transaction(writer, TECH):
             rid = str(writer.execute(
-                "INSERT INTO em_result (location, cfu, read_at, ratio) VALUES ('R', 1, now(), 0.1) RETURNING id"
+                "INSERT INTO em_result (location, cfu, read_at, ratio) VALUES ('R', 1, now(), 0.125) RETURNING id"
             ).fetchone()[0])
     with psycopg.connect(app_dsn(database), autocommit=True) as signer:
         signer.execute("SET TimeZone = 'America/New_York'")
@@ -190,23 +193,33 @@ def test_verification_does_not_depend_on_reader_session_settings(database, app_c
             assert verify_records(reader) == []
 
 
-@pytest.mark.req("CORE-SIG-011")
-def test_tiny_float_tamper_is_detected_whatever_the_reader_settings(database, app_conn, owner_conn):
-    owner_ddl(owner_conn, "ALTER TABLE public.em_result ADD COLUMN ratio float8")
+@pytest.mark.req("CORE-SIG-011", "CORE-AUD-011")
+def test_precision_tamper_is_detected(database, app_conn, owner_conn):
+    """0.10 and 0.100 are equal numbers but different recorded results: jsonb equality would
+    treat them as the same, so audited data is compared as text."""
+    owner_ddl(owner_conn, "ALTER TABLE public.em_result ADD COLUMN ratio numeric")
     with audited_transaction(owner_conn, ADMIN, reason="CC-8: add ratio column"):
         rebaseline_table(owner_conn, TABLE)
     with audited_transaction(app_conn, TECH):
         rid = str(app_conn.execute(
-            "INSERT INTO em_result (location, cfu, ratio) VALUES ('R', 1, 0.1) RETURNING id"
+            "INSERT INTO em_result (location, cfu, ratio) VALUES ('R', 1, 0.10) RETURNING id"
         ).fetchone()[0])
     sign_record(app_conn, principal(REVIEWER_OID, ["EM.Reviewer"]), TABLE, rid, 1, "REVIEWED")
     bypass_controls(owner_conn, ["public.em_result"],
-                    "UPDATE em_result SET ratio = 0.1 + 1e-16 WHERE id = %s", (rid,))
+                    "UPDATE em_result SET ratio = 0.100 WHERE id = %s", (rid,))
     with psycopg.connect(app_dsn(database), autocommit=True) as reader:
         reader.execute("SET extra_float_digits = 0")
         (sig,) = record_signatures(reader, TABLE, rid)
         assert sig.applies_to_current is False
         assert any(p.record_id == rid for p in verify_records(reader))
+
+
+@pytest.mark.req("CORE-REC-005")
+@pytest.mark.parametrize("column", ["ratio float8", "ratio real", "readings int[]", "meta json",
+                                    "amount money", "at time", "blob bytea"])
+def test_column_types_outside_the_allowlist_are_refused_even_when_attributed(owner_conn, column):
+    with pytest.raises(psycopg.Error, match="regulated tables allow only"):
+        owner_ddl(owner_conn, f"ALTER TABLE public.em_result ADD COLUMN {column}")
 
 
 # ---------------------------------------------------------------------------
@@ -308,12 +321,11 @@ def test_foreign_trigger_on_regulated_table_is_reported(app_conn, owner_conn):
         "CREATE FUNCTION public.freeze() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.version := 1; RETURN NEW; END $$"
     )
     ddl = "CREATE TRIGGER zz_freeze BEFORE UPDATE ON public.em_result FOR EACH ROW EXECUTE FUNCTION public.freeze()"
-    with pytest.raises(psycopg.Error, match="would depend on functions outside"):
+    with pytest.raises(psycopg.Error, match="would break the rules.*unexpected trigger zz_freeze"):
         owner_ddl(owner_conn, ddl)  # refused even under change control
     superuser_attack(owner_conn, ddl)
     found = [p.problem for p in verify_controls(app_conn)]
-    assert any("unexpected trigger zz_freeze" in p for p in found)
-    assert any("depends on functions outside" in p for p in found)
+    assert any("unexpected trigger zz_freeze" in p for p in found), found
 
 
 # ---------------------------------------------------------------------------
@@ -379,7 +391,9 @@ def test_gap_created_through_chain_state_is_detected(app_conn, owner_conn):
 
 
 @pytest.mark.req("CORE-AUD-006")
-def test_serializable_writers_cannot_fork_the_chain(database, app_conn):
+def test_serializable_writers_under_load_cannot_fork_the_chain(database, app_conn):
+    """Load test; the deterministic conflict is in test_chain_integrity
+    (test_repeatable_read_writers_cannot_fork_the_chain[SERIALIZABLE])."""
     errors = []
 
     def writer(n):

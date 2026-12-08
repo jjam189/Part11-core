@@ -38,12 +38,14 @@ def pytest_runtest_makereport(item, call):
 
 
 def _environment() -> list[tuple[str, str]]:
-    def git(*args: str) -> str:
+    def git(*args: str) -> str | None:
+        """Command output (possibly empty), or None if git could not run here."""
         try:
-            return subprocess.run(["git", *args], capture_output=True, text=True, timeout=5,
-                                  cwd=os.path.dirname(__file__)).stdout.strip() or "unknown"
+            done = subprocess.run(["git", *args], capture_output=True, text=True, timeout=5,
+                                  cwd=os.path.dirname(__file__))
         except (OSError, subprocess.SubprocessError):
-            return "unknown"
+            return None
+        return done.stdout.strip() if done.returncode == 0 else None
 
     try:
         import psycopg
@@ -57,15 +59,25 @@ def _environment() -> list[tuple[str, str]]:
 
     from part11core import __version__
 
+    from importlib.metadata import PackageNotFoundError, version
+
+    def dist(name: str) -> str:
+        try:
+            return version(name)
+        except PackageNotFoundError:
+            return "not installed"
+
     dirty = git("status", "--porcelain")
     return [
         ("generated_at_utc", datetime.now(timezone.utc).isoformat(timespec="seconds")),
         ("part11core_version", __version__),
-        ("git_commit", git("rev-parse", "HEAD")),
-        ("git_tree_clean", {"": "yes", "unknown": "unknown"}.get(dirty, "no")),
+        ("git_commit", git("rev-parse", "HEAD") or "unknown"),
+        ("git_tree_clean", "unknown" if dirty is None else ("yes" if dirty == "" else "no")),
         ("python", platform.python_version()),
         ("postgresql", server),
         ("platform", platform.platform()),
+        ("dependencies", ", ".join(f"{d} {dist(d)}" for d in
+                                   ("psycopg", "PyJWT", "cryptography", "fastapi", "pytest"))),
     ]
 
 

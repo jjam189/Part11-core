@@ -7,6 +7,7 @@ database controls can attribute the change to a user and record the reason for i
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -36,13 +37,13 @@ def audited_transaction(
     """
     if actor is None or not actor.strip():
         raise AuditContextError("an authenticated actor is required")
-    if len(actor.strip()) > 256 or _has_control_chars(actor):
-        raise AuditContextError("actor identifier is too long or contains control characters")
+    if len(actor.strip()) > 256 or not is_safe_text(actor):
+        raise AuditContextError("actor identifier is too long or contains control characters or other unsafe characters")
     if reason is not None and reason.strip():
         if not 5 <= len(reason.strip()) <= 2000:
             raise AuditContextError("a reason for change must be 5 to 2000 characters")
-        if _has_control_chars(reason):
-            raise AuditContextError("a reason for change cannot contain control characters")
+        if not is_safe_text(reason):
+            raise AuditContextError("a reason for change cannot contain control characters or other unsafe characters")
     if conn.info.transaction_status != TransactionStatus.IDLE:
         # Nesting inside an open transaction would let the attribution outlive this block
         # and attach to later writes in the outer transaction.
@@ -62,15 +63,47 @@ def audited_transaction(
             (actor.strip(), (reason or "").strip()),
         )
         yield conn
-        if conn.info.transaction_status == TransactionStatus.INERROR:
+        status = conn.info.transaction_status
+        if status == TransactionStatus.INERROR:
             # A database error was caught inside the block; PostgreSQL would turn the commit
             # into a silent rollback. Make the lost writes visible instead.
             raise AuditContextError("the transaction failed and was rolled back; nothing was saved")
+        if status != TransactionStatus.INTRANS:
+            # COMMIT or ROLLBACK was sent as SQL inside the block: the attributed transaction
+            # already ended, and the block cannot report whether its writes were kept.
+            raise AuditContextError(
+                "the audited transaction was ended inside the block (COMMIT or ROLLBACK sent as SQL);"
+                " its outcome cannot be confirmed"
+            )
+
+
+# The same characters part11.is_safe_text refuses in the database: control characters, and
+# invisible or bidirectional formatting characters that could make recorded text display as
+# something else. Keep the two definitions identical (a test compares them).
+UNSAFE_TEXT_PATTERN = (
+    "[\u0000-\u001f\u007f-\u009f\u061c\u180e\u200b\u200e\u200f\u2028-\u202e"
+    "\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]"
+)
+_UNSAFE_TEXT = re.compile(UNSAFE_TEXT_PATTERN)
+
+
+def is_safe_text(text: str, allow_newline: bool = False) -> bool:
+    """True if ``text`` can be stored and displayed exactly (CORE-AUD-003, CORE-SIG-012).
+
+    Refuses NUL and other control characters (a line feed only where ``allow_newline``),
+    invisible and bidirectional formatting characters, and unpaired surrogates, which cannot
+    be encoded at all.
+    """
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in text):
+        return False
+    if allow_newline:
+        text = text.replace("\n", "")
+    return _UNSAFE_TEXT.search(text) is None
 
 
 def _has_control_chars(text: str) -> bool:
-    """C0 and C1 control characters, matching PostgreSQL's [[:cntrl:]] class."""
-    return any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text)
+    """Kept for compatibility; use ``is_safe_text``."""
+    return not is_safe_text(text)
 
 
 def verify_audit_chain(conn: psycopg.Connection) -> list[ChainProblem]:

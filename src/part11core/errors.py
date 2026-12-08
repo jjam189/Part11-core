@@ -1,7 +1,8 @@
 """Exceptions and the SQLSTATE codes raised by the database controls.
 
-Every control in the migrations raises a code in the P1xxx range, so callers can tell a
-compliance refusal from an ordinary database error without parsing messages.
+Every refusal raised by a core function or trigger uses a code in the P1xxx range, so callers
+can tell a compliance refusal from an ordinary database error without parsing messages. Table
+constraints back these checks up and are not expected to fire.
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ RECORD_DELETED = "P1105"
 ID_CHANGED = "P1106"
 HARD_DELETE = "P1107"
 CHAIN_STATE_MISSING = "P1108"
+RECORD_ID_INVALID = "P1109"
+REASON_INVALID = "P1110"
 
 # Electronic signatures
 PRINTED_NAME_REQUIRED = "P1201"
@@ -29,11 +32,18 @@ ALREADY_SIGNED = "P1209"
 AUTHENTICATION_REUSED = "P1210"
 SIGNING_DISABLED = "P1211"
 SIGNATURE_INSERT_GUARD = "P1212"
+SIGNATURE_FIELD_INVALID = "P1213"
 
 # Registration and schema maintenance
 REGISTRATION_REFUSED = "P1301"
 REBASELINE_REFUSED = "P1302"
-NON_CORE_DEPENDENCY = "P1303"
+REGULATED_TABLE_RULES = "P1303"
+NON_CORE_DEPENDENCY = REGULATED_TABLE_RULES  # name used before 0.8.0
+CONFIG_KEY_RENAME = "P1304"
+CONCURRENT_INDEX = "P1305"
+
+# Verification
+VERIFY_ISOLATION = "P1401"
 
 
 def is_control_error(sqlstate: str | None) -> bool:

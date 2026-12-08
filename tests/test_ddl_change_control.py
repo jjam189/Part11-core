@@ -41,7 +41,8 @@ def ddl_entries(conn):
 @pytest.mark.parametrize("ddl", UNATTRIBUTED)
 def test_unattributed_ddl_on_controlled_objects_is_rolled_back(app_conn, owner_conn, ddl):
     new_record(app_conn)
-    with pytest.raises(psycopg.Error, match="no user is attributed"):
+    # Refused for lack of attribution, or (renames, rules) refused outright even if attributed
+    with pytest.raises(psycopg.Error, match="no user is attributed|cannot be renamed|would break the rules"):
         owner_conn.execute(ddl)
     assert verify_controls(app_conn) == []  # nothing changed
 

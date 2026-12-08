@@ -23,7 +23,7 @@ from part11core.anchors import JsonlAnchorStore, create_anchor, verify_anchors
 from part11core.identity import AuthenticationError, IdentityConfig, TokenValidator
 from part11core.review import record_history, verify_controls
 from part11core.signatures import record_signatures, sign_record
-from tests.conftest import APP_PASSWORD, APP_ROLE, _dsn_with, audit_base, bypass_controls, owner_ddl
+from tests.conftest import superuser_attack, APP_PASSWORD, APP_ROLE, _dsn_with, audit_base, bypass_controls, owner_ddl
 from tests.test_identity import AUDIENCE, IDP_KEY, TENANT, make_token, validator
 from tests.test_signatures import TABLE, new_record, principal
 
@@ -247,7 +247,6 @@ def test_replication_mode_no_longer_bypasses_controls(app_conn, owner_conn):
         ("GRANT EXECUTE ON FUNCTION part11.write_audit(text, text, text, integer, jsonb, jsonb) TO PUBLIC", "executable by PUBLIC"),
         ("ALTER FUNCTION part11.verify_audit_chain() SET search_path = public", "does not pin search_path"),
         ("GRANT CREATE ON SCHEMA part11 TO part11_app", "may create objects in the core schema"),
-        ("CREATE RULE sneaky AS ON DELETE TO public.em_result DO INSTEAD NOTHING", "rewrite rule sneaky"),
     ],
 )
 def test_verify_controls_detects_sabotage(app_conn, owner_conn, sabotage, expected):
@@ -255,6 +254,16 @@ def test_verify_controls_detects_sabotage(app_conn, owner_conn, sabotage, expect
     owner_ddl(owner_conn, sabotage)
     problems = verify_controls(app_conn)
     assert any(expected in p.problem for p in problems), problems
+
+
+@pytest.mark.req("CORE-SYS-003", "CORE-REC-005")
+def test_rewrite_rule_is_refused_even_when_attributed_and_reported_if_planted(app_conn, owner_conn):
+    rule = "CREATE RULE sneaky AS ON DELETE TO public.em_result DO INSTEAD NOTHING"
+    with pytest.raises(psycopg.Error, match="would break the rules.*rewrite rule sneaky"):
+        owner_ddl(owner_conn, rule)
+    superuser_attack(owner_conn, rule)
+    problems = verify_controls(app_conn)
+    assert any("rewrite rule sneaky" in p.problem for p in problems), problems
 
 
 # ---------------------------------------------------------------------------
@@ -288,13 +297,14 @@ def test_placeholder_reasons_are_refused(app_conn, reason):
 @pytest.mark.req("CORE-AUD-003")
 def test_placeholder_reason_is_refused_by_database_directly(app_conn):
     rid = new_record(app_conn)
-    with pytest.raises(psycopg.errors.CheckViolation):
+    with pytest.raises(psycopg.Error) as caught:
         with app_conn.transaction():
             app_conn.execute(
                 "SELECT set_config('part11.actor', 'lab.tech', true), set_config('part11.reason', 'x', true),"
                 " set_config('part11.txid', txid_current()::text, true)"
             )
             app_conn.execute("UPDATE em_result SET cfu = 9 WHERE id = %s", (rid,))
+    assert caught.value.sqlstate == "P1110"  # a control refusal, not a raw constraint error
 
 
 # ---------------------------------------------------------------------------

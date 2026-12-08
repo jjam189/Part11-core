@@ -7,8 +7,10 @@ that the database controls themselves are intact.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 import psycopg
@@ -44,9 +46,11 @@ class ControlProblem:
 
 def record_history(conn: psycopg.Connection, table: str, record_id: str) -> list[AuditEntry]:
     """Every audit entry for one record, oldest first, including signatures."""
+    # The audited JSON is read as text and parsed with exact decimals: a float would round
+    # numbers and hide a change of recorded precision (0.10 to 0.100)
     rows = conn.execute(
         "SELECT a.id, a.occurred_at, a.actor, a.action, a.reason, a.record_version,"
-        " a.old_data, a.new_data"
+        " a.old_data::text, a.new_data::text"
         " FROM part11.audit_log a"
         " JOIN part11.regulated_table rt ON rt.table_name = a.table_name"
         " WHERE rt.table_oid = %s::regclass AND a.record_id = %s"
@@ -54,17 +58,27 @@ def record_history(conn: psycopg.Connection, table: str, record_id: str) -> list
         (table, str(record_id)),
     ).fetchall()
     entries = []
-    for entry_id, at, actor, action, reason, version, old, new in rows:
+    for entry_id, at, actor, action, reason, version, old_text, new_text in rows:
+        old, new = _load(old_text), _load(new_text)
         changes: tuple[FieldChange, ...] = ()
         if action in ("INSERT", "UPDATE", "SOFT_DELETE", "SCHEMA"):
             old = old or {}
             changes = tuple(
                 FieldChange(k, old.get(k), new.get(k))
                 for k in sorted(set(old) | set(new))
-                if k not in _HIDDEN_FIELDS and old.get(k) != new.get(k)
+                if k not in _HIDDEN_FIELDS and _canonical(old.get(k)) != _canonical(new.get(k))
             )
         entries.append(AuditEntry(entry_id, at, actor, action, reason, version, changes, new))
     return entries
+
+
+def _load(text: str | None) -> Any:
+    return None if text is None else json.loads(text, parse_float=Decimal)
+
+
+def _canonical(value: Any) -> str:
+    """Exact text form for comparison: 1 and true, or 0.10 and 0.100, are different results."""
+    return json.dumps(value, sort_keys=True, default=lambda d: f"decimal:{d}")
 
 
 def verify_controls(conn: psycopg.Connection) -> list[ControlProblem]:
@@ -107,8 +121,9 @@ class DeploymentWarning:
 def verify_deployment(conn: psycopg.Connection) -> list[DeploymentWarning]:
     """Advisory checks on how the database is deployed (CORE-SYS-011).
 
-    These do not prove tampering; they flag set-ups that weaken the controls' guarantees:
-    a schema owner people can log in as directly, or a superuser schema owner.
+    These do not prove tampering; they flag two set-ups that weaken the controls' guarantees:
+    a core schema owner that is a superuser, and one that can log in directly. The other
+    deployment requirements (README) cannot be checked from inside the database.
     """
     warnings: list[DeploymentWarning] = []
     owner = conn.execute(

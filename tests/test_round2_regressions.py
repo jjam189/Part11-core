@@ -119,11 +119,11 @@ def test_dependency_on_a_custom_helper_is_refused_and_reported(app_conn, owner_c
     owner_conn.execute(
         "CREATE FUNCTION public.cfu_in_spec(v int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT v <= public.cfu_limit() $$"
     )
-    with pytest.raises(psycopg.Error, match="would depend on functions outside"):
+    with pytest.raises(psycopg.Error, match="would break the rules.*public.cfu_in_spec"):
         owner_ddl(owner_conn, "ALTER TABLE public.em_result ADD CONSTRAINT cfu_spec CHECK (public.cfu_in_spec(cfu))")
     superuser_attack(owner_conn, "ALTER TABLE public.em_result ADD CONSTRAINT cfu_spec CHECK (public.cfu_in_spec(cfu))")
     found = problems(app_conn)
-    assert any("depends on functions outside" in p for p in found)
+    assert any("public.cfu_in_spec(integer)" in p and "not built in" in p for p in found)
     assert any("table structure differs" in p for p in found)
 
 

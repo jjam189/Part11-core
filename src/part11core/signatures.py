@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 import psycopg
 
 from part11core import errors
-from part11core.db import _has_control_chars, audited_transaction
+from part11core.db import audited_transaction, is_safe_text
 from part11core.errors import ReauthenticationRequired, RetryableError, SignatureRejected
 from part11core.identity import AuthorizationError, Principal, require_role
 
@@ -81,16 +81,18 @@ def sign_record(
     if not isinstance(expected_version, int) or isinstance(expected_version, bool) \
             or not 1 <= expected_version <= 2**31 - 1:
         raise SignatureRejected("the record version must be a positive integer")
+    # The same rules the database applies, so nothing the database would store as a record
+    # can be unsignable here, and nothing refused here reaches the database as a raw error
     record_id = str(record_id)
-    if not 1 <= len(record_id) <= 256 or not record_id.isprintable():
-        raise SignatureRejected("the record ID is empty, too long or contains control characters")
-    for label, value, limit in (("printed name", signer.printed_name, 256),
-                                ("username", signer.username, 256),
-                                ("comment", comment or "", 2000)):
+    if not 1 <= len(record_id) <= 256 or not is_safe_text(record_id):
+        raise SignatureRejected("the record ID is empty, too long or contains control characters or other unsafe characters")
+    for label, value, limit, newline in (("printed name", signer.printed_name, 256, False),
+                                         ("username", signer.username, 256, False),
+                                         ("comment", comment or "", 2000, True)):
         if len(value) > limit:
             raise SignatureRejected(f"the {label} exceeds {limit} characters")
-        if label != "comment" and _has_control_chars(value):
-            raise SignatureRejected(f"the {label} contains control characters")
+        if not is_safe_text(value, allow_newline=newline):
+            raise SignatureRejected(f"the {label} contains control characters or other unsafe characters")
 
     auth_time = (
         datetime.fromtimestamp(signer.auth_time, tz=timezone.utc) if signer.auth_time else None
@@ -113,8 +115,12 @@ def sign_record(
         if exc.sqlstate in (errors.REAUTH_REQUIRED, errors.AUTHENTICATION_REUSED):
             raise ReauthenticationRequired(window or 0) from None
         # Control refusals, constraint violations (23), invalid input (22) and unknown objects
-        # or functions (42) are all refusals of this signature, never server errors
-        if errors.is_control_error(exc.sqlstate) or (exc.sqlstate or "")[:2] in ("22", "23", "42"):
+        # or functions (42) are refusals of this signature. A missing privilege (42501) is a
+        # deployment fault, not a refusal, and is raised as the error it is.
+        sqlstate = exc.sqlstate or ""
+        if errors.is_control_error(sqlstate) or (
+            sqlstate[:2] in ("22", "23", "42") and sqlstate != "42501"
+        ):
             raise SignatureRejected(exc.diag.message_primary or str(exc)) from None
         if isinstance(exc, (psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected)):
             raise RetryableError("the signature conflicted with a concurrent change; retry") from None

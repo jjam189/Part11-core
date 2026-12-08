@@ -110,7 +110,8 @@ def test_stale_authentication_requires_reauthentication(app_conn):
 def test_database_enforces_reauthentication_window_independently(app_conn, auth_time_offset):
     """Even if application code skipped its own check, the database refuses."""
     rid = new_record(app_conn)
-    auth_time = datetime.now(timezone.utc) + timedelta(seconds=auth_time_offset)
+    # A whole-second time, as identity providers issue, so only the window can refuse it
+    auth_time = datetime.now(timezone.utc).replace(microsecond=0) + timedelta(seconds=auth_time_offset)
     with pytest.raises(psycopg.Error, match="re-authentication within 300 seconds"):
         with audited_transaction(app_conn, REVIEWER_OID, reason="Electronic signature"):
             app_conn.execute(
