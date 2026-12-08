@@ -1,0 +1,190 @@
+"""Identity: validate tokens from the client's identity provider and map them to roles.
+
+Built on standard OpenID Connect so it works with Microsoft Entra ID (the default
+configuration) and Okta. The app never sees or stores passwords: users authenticate at the
+client's identity provider, and the API accepts only signed access tokens issued for it.
+
+Entra ID setup, per client:
+  * Register the API as an app, define App Roles (for example Viewer, Reviewer, Approver,
+    Administrator) and assign users or groups to them. App Roles arrive in the ``roles``
+    claim and avoid the group-overage problem of the ``groups`` claim.
+  * Add the optional claim ``auth_time`` to access tokens. Electronic signatures
+    (increment 3) use it to prove the signer re-authenticated just before signing.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+import jwt
+
+ALLOWED_ALGORITHMS = ("RS256",)  # CORE-IAM-002: asymmetric signatures only, never "none"
+CLOCK_SKEW_SECONDS = 60
+
+
+class AuthenticationError(Exception):
+    """The token is missing, invalid, expired, or not issued for this deployment."""
+
+
+class AuthorizationError(Exception):
+    """The user is authenticated but lacks the role the action requires."""
+
+
+@dataclass(frozen=True)
+class IdentityConfig:
+    """Per-deployment identity settings. One deployment trusts exactly one issuer."""
+
+    issuer: str
+    audience: str
+    jwks_url: str
+    actor_claim: str = "oid"             # Entra: directory object ID. Okta: use "uid" or "sub".
+    roles_claim: str = "roles"
+    name_claim: str = "name"
+    username_claim: str = "preferred_username"
+    tenant_id: str | None = None         # Entra: must match the "tid" claim when set
+    role_map: Mapping[str, str] = field(default_factory=dict)  # IdP role value -> app role
+
+    @classmethod
+    def for_entra(
+        cls,
+        tenant_id: str,
+        audience: str,
+        role_map: Mapping[str, str] | None = None,
+    ) -> "IdentityConfig":
+        return cls(
+            issuer=f"https://login.microsoftonline.com/{tenant_id}/v2.0",
+            audience=audience,
+            jwks_url=f"https://login.microsoftonline.com/{tenant_id}/discovery/v2.0/keys",
+            tenant_id=tenant_id,
+            role_map=dict(role_map or {}),
+        )
+
+    @classmethod
+    def for_okta(
+        cls,
+        okta_domain: str,
+        audience: str,
+        auth_server: str = "default",
+        role_map: Mapping[str, str] | None = None,
+    ) -> "IdentityConfig":
+        base = f"https://{okta_domain}/oauth2/{auth_server}"
+        return cls(
+            issuer=base,
+            audience=audience,
+            jwks_url=f"{base}/v1/keys",
+            actor_claim="uid",
+            roles_claim="groups",
+            username_claim="sub",
+            role_map=dict(role_map or {}),
+        )
+
+
+@dataclass(frozen=True)
+class Principal:
+    """An authenticated user, as the rest of the core sees them."""
+
+    actor: str                 # stable ID written to the audit trail
+    display_name: str          # printed name, used in signature manifestations
+    username: str
+    roles: frozenset[str]      # app roles after mapping
+    auth_time: int | None      # epoch seconds of the last interactive authentication
+    issued_at: int | None
+    claims: Mapping[str, Any] = field(repr=False, compare=False)
+
+    def has_role(self, role: str) -> bool:
+        return role in self.roles
+
+    def authenticated_within(self, seconds: int, now: float | None = None) -> bool:
+        """True if the user authenticated interactively within the last ``seconds``."""
+        if self.auth_time is None:
+            return False
+        now = time.time() if now is None else now
+        return 0 <= now - self.auth_time <= seconds + CLOCK_SKEW_SECONDS
+
+
+SigningKeyResolver = Callable[[str], Any]
+"""Given a raw JWT, return the public key that should verify it."""
+
+
+def jwks_key_resolver(jwks_url: str) -> SigningKeyResolver:
+    """Resolve signing keys from the identity provider's published JWKS, with caching."""
+    client = jwt.PyJWKClient(jwks_url, cache_keys=True, lifespan=3600)
+    return lambda token: client.get_signing_key_from_jwt(token).key
+
+
+class TokenValidator:
+    def __init__(self, config: IdentityConfig, key_resolver: SigningKeyResolver | None = None):
+        self.config = config
+        self._resolve_key = key_resolver or jwks_key_resolver(config.jwks_url)
+
+    def validate(self, token: str) -> Principal:
+        """Validate a bearer access token and return the principal. Raises AuthenticationError."""
+        if not token:
+            raise AuthenticationError("missing bearer token")
+        cfg = self.config
+
+        try:
+            header = jwt.get_unverified_header(token)
+        except jwt.PyJWTError as exc:
+            raise AuthenticationError(f"malformed token: {exc}") from None
+        if header.get("alg") not in ALLOWED_ALGORITHMS:
+            raise AuthenticationError(f"token algorithm {header.get('alg')!r} is not allowed")
+
+        try:
+            key = self._resolve_key(token)
+            claims = jwt.decode(
+                token,
+                key=key,
+                algorithms=list(ALLOWED_ALGORITHMS),
+                audience=cfg.audience,
+                issuer=cfg.issuer,
+                leeway=CLOCK_SKEW_SECONDS,
+                options={"require": ["exp", "iat", "iss", "aud"]},
+            )
+        except jwt.ExpiredSignatureError:
+            raise AuthenticationError("token has expired") from None
+        except jwt.PyJWTError as exc:
+            raise AuthenticationError(f"token rejected: {exc}") from None
+
+        if cfg.tenant_id is not None and claims.get("tid") != cfg.tenant_id:
+            raise AuthenticationError("token was issued for a different tenant")
+
+        actor = claims.get(cfg.actor_claim)
+        if not isinstance(actor, str) or not actor.strip():
+            raise AuthenticationError(f"token has no {cfg.actor_claim!r} claim to identify the user")
+
+        return Principal(
+            actor=actor,
+            display_name=str(claims.get(cfg.name_claim) or claims.get(cfg.username_claim) or actor),
+            username=str(claims.get(cfg.username_claim) or ""),
+            roles=map_roles(claims.get(cfg.roles_claim), cfg.role_map),
+            auth_time=_int_or_none(claims.get("auth_time")),
+            issued_at=_int_or_none(claims.get("iat")),
+            claims=claims,
+        )
+
+
+def map_roles(raw: Any, role_map: Mapping[str, str]) -> frozenset[str]:
+    """Translate IdP role values to app roles. Unmapped values grant nothing (CORE-IAM-004)."""
+    if raw is None:
+        return frozenset()
+    values: Iterable[Any] = [raw] if isinstance(raw, str) else raw
+    if not role_map:
+        return frozenset(v for v in values if isinstance(v, str))
+    return frozenset(role_map[v] for v in values if isinstance(v, str) and v in role_map)
+
+
+def require_role(principal: Principal, *roles: str) -> None:
+    """Raise AuthorizationError unless the principal holds at least one of ``roles``."""
+    if not any(principal.has_role(r) for r in roles):
+        raise AuthorizationError(f"requires one of: {', '.join(roles)}")
+
+
+def _int_or_none(value: Any) -> int | None:
+    try:
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None

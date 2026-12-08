@@ -4,10 +4,10 @@ A reusable 21 CFR Part 11 foundation for GMP-adjacent tools, built on PostgreSQL
 Controls are enforced in the database, so no application bug or future feature can bypass
 them.
 
-**Status:** increment 1 of 8 (versioned records and the hash-chained audit trail). Not yet
+**Status:** increments 1 and 2 of 8 (audit trail, versioned records, identity). Not yet
 validated; not for GMP use.
 
-## What increment 1 provides
+## What increments 1 and 2 provide
 
 - **Audit trail.** Every insert, update and soft delete on a registered table writes an audit
   entry with user, server timestamp, old and new values, record version and reason for change.
@@ -18,6 +18,30 @@ validated; not for GMP use.
 - **Hash chain.** Each entry stores the SHA-256 hash of the previous one.
   `verify_audit_chain()` detects altered, removed or reordered entries.
 - **Versioned records.** No hard deletes; versions are set by the database.
+- **Identity.** Requests are authenticated with access tokens from the client's identity
+  provider (Microsoft Entra ID by default, Okta supported). The audit actor is the user's
+  directory ID from the validated token, and app roles come from an explicit role mapping.
+
+## Entra ID setup per client
+
+1. Register the API as an app in the client's tenant and set its Application ID URI (the
+   token audience).
+2. Define App Roles (for example `EM.Viewer`, `EM.Reviewer`, `EM.Approver`) and assign users
+   or groups to them.
+3. Add the optional claim `auth_time` to access tokens, which electronic signatures need.
+4. Configure the deployment:
+
+```python
+from part11core.identity import IdentityConfig, TokenValidator
+from part11core.api import Part11
+
+config = IdentityConfig.for_entra(
+    tenant_id="<client tenant id>",
+    audience="api://part11-em-trending",
+    role_map={"EM.Viewer": "Viewer", "EM.Reviewer": "Reviewer", "EM.Approver": "Approver"},
+)
+part11 = Part11(validator=TokenValidator(config), dsn=APP_DSN)
+```
 
 ## Usage
 
@@ -61,8 +85,8 @@ that provide its evidence and their results.
 
 ## Build order
 
-1. Versioned records and hash-chained audit trail (this increment)
-2. Identity provider sign-in and role mapping
+1. Versioned records and hash-chained audit trail (done)
+2. Identity provider sign-in and role mapping (done)
 3. Electronic signatures with forced re-authentication and content hashing
 4. Workflow state machine and separation of duties
 5. PDF and CSV exports with signatures and audit history

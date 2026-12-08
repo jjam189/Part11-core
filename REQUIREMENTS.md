@@ -1,7 +1,7 @@
-# Part 11 Core Requirements (v0.1, draft)
+# Part 11 Core Requirements (v0.2, draft)
 
-Status: draft for the first build increment (audit trail and versioned records). Electronic
-signatures, identity provider integration, exports and workflow are later increments.
+Status: draft covering increments 1 and 2 (audit trail, versioned records, identity). Electronic
+signatures, exports and workflow are later increments.
 
 Every requirement is tested by at least one automated test tagged with its ID. Run
 `pytest --trace-out traceability.csv` to produce the requirement-to-test trace.
@@ -28,10 +28,22 @@ Every requirement is tested by at least one automated test tagged with its ID. R
 | CORE-REC-004 | Regulated tables cannot be truncated. | High |
 | CORE-REC-005 | A table can only be registered as regulated if it has the required id, version and is_deleted columns. | Not high |
 
-## Known limits of this increment
+## Identity and access
+
+| ID | Requirement | Risk |
+| --- | --- | --- |
+| CORE-IAM-001 | Every API request must carry a valid access token from the deployment's identity provider; requests without one are rejected. | High |
+| CORE-IAM-002 | Tokens are accepted only if signed with the identity provider's published asymmetric key (RS256), unexpired, and issued by the configured issuer, for the configured audience and, for Entra ID, the configured tenant. Unsigned, symmetric, tampered and malformed tokens are rejected. | High |
+| CORE-IAM-003 | The user recorded in the audit trail is the stable directory identifier from the validated token, never a username, display name or any value supplied in the request. | High |
+| CORE-IAM-004 | App roles come only from an explicit mapping of identity provider roles. Unmapped roles grant nothing, and actions are refused when the user lacks the required role. | High |
+| CORE-IAM-005 | The time of the user's last interactive authentication is available to later controls, so that electronic signatures can require recent re-authentication. | High |
+
+## Known limits
 
 - A database superuser can bypass triggers. The hash chain makes that tampering detectable,
   but deletion of the newest entries is only detectable once the chain head is anchored to
   write-once storage outside the database (planned increment).
-- The `actor` value is trusted from the application layer. The identity provider increment
-  will derive it from a validated token, never from user input.
+- The core trusts that a client module opens audited transactions only through `Part11.audited`,
+  which takes the actor from the validated token. Code review and the module's own validation
+  must confirm this.
+- Session inactivity locking is a front-end control and is not yet implemented.
