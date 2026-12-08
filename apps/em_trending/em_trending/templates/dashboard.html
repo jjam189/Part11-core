@@ -1,0 +1,55 @@
+{% extends "base.html" %}
+{% block title %}Trends {{ month.strftime('%B %Y') }}{% endblock %}
+{% block body %}
+<div class="heading">
+  <h1>{{ month.strftime('%B %Y') }}</h1>
+  <nav class="months">{% for m in months %}<a href="/month/{{ m.strftime('%Y-%m') }}"{% if m == month %} aria-current="page"{% endif %}>{{ m.strftime('%b') }}</a>{% endfor %}</nav>
+</div>
+
+<section class="tiles">
+  <div class="tile"><span class="label">Samples</span><span class="value">{{ report.samples }}</span></div>
+  {% set alerts = report.excursions|selectattr('level', 'equalto', 'alert')|list %}
+  {% set actions = report.excursions|selectattr('level', 'equalto', 'action')|list %}
+  <div class="tile"><span class="label"><span class="sym alert" aria-hidden="true">▲</span> Alert excursions</span><span class="value">{{ alerts|length }}</span></div>
+  <div class="tile"><span class="label"><span class="sym action" aria-hidden="true">◆</span> Action excursions</span><span class="value">{{ actions|length }}</span></div>
+  <div class="tile"><span class="label">Trend flags</span><span class="value">{{ report.trend_flags|length }}</span></div>
+</section>
+
+<p><a class="button" href="/reviews/{{ month.strftime('%Y-%m') }}">{% if has_review %}Open the signed review{% else %}Monthly review{% endif %}</a></p>
+
+{% if report.trend_flags %}
+<h2>Trend flags</h2>
+<ul class="flags">
+{% for f in report.trend_flags %}
+  <li><strong>{{ f.rule }}</strong> · {{ f.detail }}</li>
+{% endfor %}
+</ul>
+{% endif %}
+
+<h2>Excursions</h2>
+{% if report.excursions %}
+<table class="data">
+  <thead><tr><th>Date</th><th>Location</th><th class="num">CFU</th><th>Level</th><th>Organism</th></tr></thead>
+  <tbody>
+  {% for e in report.excursions %}
+  <tr><td><a href="/results/{{ e.result_id }}">{{ e.sampled_at[:10] }}</a></td>
+      <td>{{ e.location_id }}<br><small>Grade {{ e.grade }} · {{ e.sample_type }}</small></td>
+      <td class="num">{{ e.cfu }}</td>
+      <td><span class="status {{ e.level }}">{% if e.level == 'action' %}◆ Action{% else %}▲ Alert{% endif %}</span><br><small>limit {{ e.action_limit if e.level == 'action' else e.alert_level }}</small></td>
+      <td><i>{{ e.organism or '' }}</i></td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% else %}<p class="muted">No excursions this month.</p>{% endif %}
+
+<h2>Trends by location</h2>
+<p class="muted">Three months to the end of {{ month.strftime('%B') }}. Select a point to open the result and its history.</p>
+<div class="charts">
+{% for c in charts %}
+  <figure class="card">
+    <figcaption><strong>{{ c.loc.id }}</strong> · {{ c.loc.room }} · Grade {{ c.loc.grade }} {{ c.loc.sample_type|lower }} <small>({{ c.unit }})</small><br><small>{{ c.loc.description }}</small></figcaption>
+    {{ c.svg }}
+  </figure>
+{% endfor %}
+</div>
+{% endblock %}

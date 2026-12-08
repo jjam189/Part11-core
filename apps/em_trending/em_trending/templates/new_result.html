@@ -1,0 +1,22 @@
+{% extends "base.html" %}
+{% block title %}Enter a result{% endblock %}
+{% block body %}
+<section class="narrow">
+<h1>Enter a result</h1>
+{% if error %}<p class="banner bad" role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="/results" class="card form">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Location
+    <select name="location_id" required>
+      {% for l in locations %}<option value="{{ l.id }}"{% if values.location_id == l.id %} selected{% endif %}>{{ l.id }} · Grade {{ l.grade }} {{ l.sample_type|lower }} · {{ l.room }}</option>{% endfor %}
+    </select></label>
+  <label>Sampled (site time) <input type="datetime-local" name="sampled_at" value="{{ values.sampled_at or '' }}" required></label>
+  <label>Sampled by <input name="sampled_by" value="{{ values.sampled_by or '' }}" required></label>
+  <label>Count (CFU) <input type="number" name="cfu" min="0" max="10000" value="{{ values.cfu or '' }}" required></label>
+  <label>Organism (if identified) <input name="organism" value="{{ values.organism or '' }}"></label>
+  <label>Note <input name="note" value="{{ values.note or '' }}"></label>
+  <button type="submit">Save result</button>
+</form>
+<p class="muted">A new result needs no reason. Any later change to it needs one and is kept in the audit trail.</p>
+</section>
+{% endblock %}

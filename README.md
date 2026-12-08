@@ -214,6 +214,13 @@ config = IdentityConfig.for_entra(
 part11 = Part11(validator=TokenValidator(config), dsn=APP_DSN)
 ```
 
+## Demonstration app
+
+`apps/em_trending` is a small environmental monitoring trending app built on this core: result
+entry and correction with reasons, trend rules and charts, a monthly review signed twice with
+re-authentication, and a verification page that catches a change made behind the application.
+It is a demonstration, not a validated system. See its README to run it.
+
 ## Usage
 
 ```python

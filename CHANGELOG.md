@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Added `apps/em_trending`, a demonstration EM trending app on the core (FastAPI, no
+  JavaScript), with a stand-in identity provider, three months of generated data, a scripted
+  end-to-end scenario and 16 tests that drive it over HTTP against PostgreSQL. The core itself
+  is unchanged.
+
 ## 0.10.0 (red-team round 6)
 
 Round 6 attacked 0.9.0 from four angles: the application role, API and concurrency;

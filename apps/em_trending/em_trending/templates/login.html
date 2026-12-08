@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Sign in{% endblock %}
+{% block body %}
+<section class="narrow">
+<h1>Sign in</h1>
+{% if error %}<p class="banner bad" role="alert">{{ error }}</p>{% endif %}
+<form method="post" action="/login" class="card form">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="next" value="{{ next }}">
+  <label>Username <input name="username" autocomplete="username" required></label>
+  <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+  <button type="submit">Sign in</button>
+</form>
+<h2>Demo accounts</h2>
+<table class="data">
+  <thead><tr><th>Person</th><th>Username</th><th>Password</th><th>Can</th></tr></thead>
+  <tbody>
+  {% for a in accounts %}
+  <tr><td>{{ a.name }}<br><small>{{ a.title }}</small></td><td><code>{{ a.username }}</code></td>
+      <td><code>{{ a.password }}</code></td>
+      <td><small>{% if 'Lab.Tech' in a.app_roles %}Enter and correct results{% elif 'QA.Reviewer' in a.app_roles %}Correct results, create and sign the review (Reviewed){% else %}Sign the review (Approved){% endif %}</small></td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+<p class="muted">These accounts stand in for the client's identity provider (Entra ID or Okta in a real deployment).</p>
+</section>
+{% endblock %}

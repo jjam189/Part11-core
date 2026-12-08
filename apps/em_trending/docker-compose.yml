@@ -1,0 +1,33 @@
+# EM trending demo: PostgreSQL 16 with the Part 11 core, and the web app.
+#   docker compose -f apps/em_trending/docker-compose.yml up --build
+# then open http://localhost:8000 and sign in with one of the demo accounts on the login page.
+#
+# The app shares the database container's network, so it reaches PostgreSQL on 127.0.0.1.
+# The core refuses an unencrypted database connection over a network; over loopback it is allowed.
+# The passwords below are for this local demo only.
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_PASSWORD: em-demo-admin
+    ports:
+      - "127.0.0.1:8000:8000"   # the app's port, published here because the app uses this network
+    volumes:
+      - em_demo_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 2s
+      retries: 30
+  app:
+    build:
+      context: ../..
+      dockerfile: apps/em_trending/Dockerfile
+    network_mode: "service:db"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      ADMIN_DSN: "host=127.0.0.1 user=postgres password=em-demo-admin dbname=postgres"
+      APP_DSN: "host=127.0.0.1 dbname=em_demo user=em_demo_app password=em-demo-only"
+volumes:
+  em_demo_data:

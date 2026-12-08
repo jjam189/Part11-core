@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}Review {{ rid }}{% endblock %}
+{% block body %}
+<h1>Monthly EM review · {{ month.strftime('%B %Y') }}</h1>
+{% if error %}<p class="banner bad" role="alert">{{ error }}</p>{% endif %}
+{% if notice %}<p class="banner good" role="status">✓ {{ notice }}</p>{% endif %}
+
+{% if record %}
+<p class="muted">Record {{ rid }}, version {{ record.version }}. The summary below is the snapshot stored with the record when it was created, so later changes to results cannot alter what was signed.</p>
+<section class="card">
+  <h2>Signatures</h2>
+  {% if signatures %}
+  <ul class="sigs">{% for s in signatures %}
+    <li><strong>{{ s.manifestation() }}</strong>
+      {% if s.comment %}<br>Comment: “{{ s.comment }}”{% endif %}
+      <br><small>{% if s.verified %}✓ Signature matches its audit entry{% else %}✗ Signature does not match its audit entry{% endif %}
+      · {% if s.applies_to_current %}applies to the current version{% else %}signed an earlier version{% endif %}</small></li>
+  {% endfor %}</ul>
+  {% else %}<p class="muted">Not signed yet.</p>{% endif %}
+  {% if meaning %}
+  <form method="post" action="/reviews/{{ month.strftime('%Y-%m') }}/sign" class="form">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <input type="hidden" name="version" value="{{ record.version }}">
+    <input type="hidden" name="meaning" value="{{ meaning }}">
+    <p>Sign as <strong>{{ user.printed_name }}</strong> with the meaning <strong>{{ 'Reviewed' if meaning == 'REVIEWED' else 'Approved' }}</strong>. Re-enter your password: it is the authentication this signature rests on.</p>
+    <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+    <label>Comment (optional) <input name="comment" maxlength="2000"></label>
+    <button type="submit">Sign</button>
+  </form>
+  {% endif %}
+</section>
+<h2>Conclusion</h2>
+<p class="card">{{ record.conclusion }}</p>
+{% else %}
+<p class="muted">No review record exists for this month yet. The summary below is calculated from the results as they stand now.</p>
+{% if 'Reviewer' in user.roles %}
+<form method="post" action="/reviews/{{ month.strftime('%Y-%m') }}" class="card form">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Conclusion and actions <textarea name="conclusion" rows="4" required></textarea></label>
+  <button type="submit">Create the review record</button>
+</form>
+{% endif %}
+{% endif %}
+
+<h2>Summary</h2>
+<table class="data">
+  <thead><tr><th>Grade</th><th class="num">Samples</th><th class="num">▲ Alert</th><th class="num">◆ Action</th></tr></thead>
+  <tbody>{% for g, c in report.by_grade.items() %}<tr><td>{{ g }}</td><td class="num">{{ c.samples }}</td><td class="num">{{ c.alert }}</td><td class="num">{{ c.action }}</td></tr>{% endfor %}</tbody>
+</table>
+{% if report.trend_flags %}
+<h2>Trend flags</h2>
+<ul class="flags">{% for f in report.trend_flags %}<li><strong>{{ f.rule }}</strong> · {{ f.detail }}</li>{% endfor %}</ul>
+{% endif %}
+<h2>Excursions</h2>
+<table class="data">
+  <thead><tr><th>Date</th><th>Location</th><th class="num">CFU</th><th>Level</th><th>Organism</th></tr></thead>
+  <tbody>{% for e in report.excursions %}
+  <tr><td><a href="/results/{{ e.result_id }}">{{ e.sampled_at[:10] }}</a></td><td>{{ e.location_id }}</td><td class="num">{{ e.cfu }}</td>
+      <td><span class="status {{ e.level }}">{% if e.level == 'action' %}◆ Action{% else %}▲ Alert{% endif %}</span></td><td><i>{{ e.organism or '' }}</i></td></tr>
+  {% else %}<tr><td colspan="5" class="muted">None.</td></tr>{% endfor %}</tbody>
+</table>
+{% endblock %}

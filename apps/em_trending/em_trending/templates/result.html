@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+{% block title %}Result {{ r.location_id }}{% endblock %}
+{% block body %}
+<h1>{{ r.location_id }} · {{ r.sampled_at|local }}</h1>
+{% if error %}<p class="banner bad" role="alert">{{ error }}</p>{% endif %}
+{% if notice %}<p class="banner good" role="status">✓ {{ notice }}</p>{% endif %}
+<section class="card facts">
+  <div><span class="label">Count</span><span class="value">{{ r.cfu }} <small>{{ unit }}</small></span></div>
+  <div><span class="label">Status</span><span class="status {{ level }}">{% if level == 'action' %}◆ Action excursion{% elif level == 'alert' %}▲ Alert excursion{% else %}✓ Within limits{% endif %}</span></div>
+  <div><span class="label">Limits</span>Alert {{ r.alert_level }} · Action {{ r.action_limit }}</div>
+  <div><span class="label">Organism</span><i>{{ r.organism or 'None recorded' }}</i></div>
+  <div><span class="label">Location</span>{{ r.room }}, Grade {{ r.grade }} {{ r.sample_type|lower }}<br><small>{{ r.description }}</small></div>
+  <div><span class="label">Sampled by</span>{{ r.sampled_by }}</div>
+  <div><span class="label">Record version</span>{{ r.version }}</div>
+</section>
+
+<h2>Audit trail for this result</h2>
+<ol class="history">
+{% for e in history %}
+  <li><div><strong>{{ e.action|title }}</strong> by {{ e.actor|who }} · {{ e.occurred_at|local }} · version {{ e.record_version }}</div>
+    {% if e.reason %}<div>Reason: “{{ e.reason }}”</div>{% endif %}
+    {% if e.action == 'UPDATE' %}
+    <ul>{% for c in e.changes %}<li>{{ c.field }}: <del>{{ c.old }}</del> → <ins>{{ c.new }}</ins></li>{% endfor %}</ul>
+    {% endif %}
+  </li>
+{% endfor %}
+</ol>
+
+{% if can_correct %}
+<h2>Correct this result</h2>
+<form method="post" action="/results/{{ r.id }}/correct" class="card form">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="version" value="{{ r.version }}">
+  <label>Count (CFU) <input type="number" name="cfu" min="0" max="10000" value="{{ r.cfu }}" required></label>
+  <label>Organism <input name="organism" value="{{ r.organism or '' }}"></label>
+  <label>Reason for the change (required) <textarea name="reason" rows="2" minlength="5" maxlength="2000"></textarea></label>
+  <button type="submit">Save correction</button>
+</form>
+<p class="muted">The reason box is not marked required in the page on purpose: try saving without one and the database itself refuses the change.</p>
+{% endif %}
+{% endblock %}

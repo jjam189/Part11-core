@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block title %}Verification{% endblock %}
+{% block body %}
+<h1>Verification</h1>
+<p class="muted">Run {{ ran_at.strftime('%d %b %Y %H:%M') }} over {{ entries }} audit trail entries.</p>
+{% for name, problems in checks %}
+<section class="card check">
+  <h2>{% if problems %}<span class="status action">✗</span>{% else %}<span class="status good">✓</span>{% endif %} {{ name }}</h2>
+  {% if problems %}
+  <ul>{% for p in problems %}<li>{% for k, v in p.items() %}<strong>{{ k|replace('_', ' ') }}:</strong> {{ v }}{% if not loop.last %} · {% endif %}{% endfor %}</li>{% endfor %}</ul>
+  {% else %}<p class="muted">No problems found.</p>{% endif %}
+</section>
+{% endfor %}
+{% endblock %}
