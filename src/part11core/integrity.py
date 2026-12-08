@@ -47,8 +47,13 @@ def verify_chain_independently(conn: psycopg.Connection) -> list[ChainProblem]:
     """Recompute the whole chain in Python. An empty list means the chain is intact."""
     problems: list[ChainProblem] = []
     prev, last = GENESIS_HASH, 0
+    # Read the chain state first, then check entries up to it: entries committed while the
+    # check runs are left for the next run instead of raising a false alarm.
+    state = conn.execute("SELECT last_id, last_hash FROM part11.chain_state").fetchone()
+    if state is None:
+        return [ChainProblem(0, "chain state is missing")]
     with conn.cursor() as cur:
-        cur.execute(_ENTRY_SQL)
+        cur.execute(_ENTRY_SQL.replace("ORDER BY id", "WHERE id <= %s ORDER BY id"), (state[0],))
         for (entry_id, at, actor, reason, table, record, action, version,
              old_text, new_text, prev_hash, row_hash) in cur:
             if entry_id != last + 1:
@@ -61,8 +66,7 @@ def verify_chain_independently(conn: psycopg.Connection) -> list[ChainProblem]:
                 problems.append(ChainProblem(entry_id, "row_hash does not match the entry content (recomputed independently)"))
             prev, last = row_hash, entry_id
 
-    state = conn.execute("SELECT last_id, last_hash FROM part11.chain_state").fetchone()
-    if state is None or tuple(state) != (last, prev):
+    if (last, prev) != tuple(state):
         problems.append(ChainProblem(last, "chain state does not match the newest entry"))
     return problems
 
@@ -73,22 +77,31 @@ class FunctionProblem:
     problem: str
 
 
+# Full definitions: pg_get_functiondef covers body, arguments, return type, STRICT, SECURITY
+# DEFINER, volatility, parallel safety, leakproof, cost and settings. Core table triggers
+# and the DDL event triggers are fingerprinted too, so a same-named object pointed at a
+# different function or event is reported.
 _FUNCTION_SQL = (
-    "SELECT p.oid::regprocedure::text, p.prosrc, coalesce(p.proconfig, '{}'::text[]),"
-    " p.prosecdef, p.provolatile::text, l.lanname"
-    " FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace"
-    " JOIN pg_language l ON l.oid = p.prolang"
-    " WHERE n.nspname = 'part11' ORDER BY 1"
+    "SELECT 'function ' || p.oid::regprocedure::text, pg_get_functiondef(p.oid)"
+    " FROM pg_proc p WHERE p.pronamespace = 'part11'::regnamespace"
+    " UNION ALL"
+    " SELECT 'trigger ' || c.relname || '.' || g.tgname, pg_get_triggerdef(g.oid) || ' enabled=' || g.tgenabled::text"
+    " FROM pg_trigger g JOIN pg_class c ON c.oid = g.tgrelid"
+    " WHERE c.relnamespace = 'part11'::regnamespace AND NOT g.tgisinternal"
+    " UNION ALL"
+    " SELECT 'event trigger ' || e.evtname,"
+    " concat_ws(' ', e.evtevent, e.evtfoid::regprocedure::text, e.evtenabled::text, e.evttags::text)"
+    " FROM pg_event_trigger e WHERE e.evtname LIKE 'part11%%'"
+    " ORDER BY 1"
 )
 
 
 def function_fingerprints(conn: psycopg.Connection) -> dict[str, str]:
-    """SHA-256 of each core function's body, settings, security mode, volatility and language."""
-    prints = {}
-    for name, src, config, secdef, volatility, lang in conn.execute(_FUNCTION_SQL).fetchall():
-        material = json.dumps([src, list(config), secdef, volatility, lang])
-        prints[name] = hashlib.sha256(material.encode("utf-8")).hexdigest()
-    return prints
+    """SHA-256 of each core function's full definition, core trigger and event trigger."""
+    return {
+        name: hashlib.sha256(definition.encode("utf-8")).hexdigest()
+        for name, definition in conn.execute(_FUNCTION_SQL).fetchall()
+    }
 
 
 def shipped_manifest() -> dict[str, str]:

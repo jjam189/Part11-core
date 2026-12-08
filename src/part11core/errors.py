@@ -14,6 +14,7 @@ CREATED_DELETED = "P1104"
 RECORD_DELETED = "P1105"
 ID_CHANGED = "P1106"
 HARD_DELETE = "P1107"
+CHAIN_STATE_MISSING = "P1108"
 
 # Electronic signatures
 PRINTED_NAME_REQUIRED = "P1201"
@@ -27,6 +28,11 @@ SEPARATION_OF_DUTIES = "P1208"
 ALREADY_SIGNED = "P1209"
 AUTHENTICATION_REUSED = "P1210"
 SIGNING_DISABLED = "P1211"
+SIGNATURE_INSERT_GUARD = "P1212"
+
+# Registration and schema maintenance
+REGISTRATION_REFUSED = "P1301"
+REBASELINE_REFUSED = "P1302"
 
 
 def is_control_error(sqlstate: str | None) -> bool:
@@ -60,3 +66,7 @@ class ReauthenticationRequired(Exception):
 
 class SignatureRejected(Exception):
     """A control refused the signature (record changed, separation of duties, and so on)."""
+
+
+class RetryableError(Exception):
+    """A transient conflict (serialization failure or deadlock); the caller should retry."""

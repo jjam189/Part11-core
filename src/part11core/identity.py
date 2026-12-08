@@ -155,9 +155,9 @@ class TokenValidator:
         if iat is None or exp is None or exp - iat > MAX_TOKEN_LIFETIME_SECONDS:
             raise AuthenticationError("token lifetime exceeds the allowed maximum")
         raw_auth_time = claims.get("auth_time")
-        auth_time = _int_or_none(raw_auth_time)
-        if raw_auth_time is not None and (auth_time is None or isinstance(raw_auth_time, bool)):
+        if raw_auth_time is not None and (type(raw_auth_time) is not int or raw_auth_time <= 0):
             raise AuthenticationError("auth_time claim is not a valid timestamp")
+        auth_time = raw_auth_time
         if auth_time is not None and auth_time > iat + CLOCK_SKEW_SECONDS:
             raise AuthenticationError("token claims an authentication after it was issued")
 
@@ -176,7 +176,8 @@ class TokenValidator:
         if cfg.required_scope is not None and cfg.required_scope not in scopes:
             raise AuthenticationError(f"token lacks the required scope {cfg.required_scope!r}")
         if cfg.allowed_client_ids is not None:
-            client = claims.get("azp", claims.get("appid"))
+            # Entra v2: azp; Entra v1: appid; Okta: cid
+            client = next((claims[k] for k in ("azp", "appid", "cid") if k in claims), None)
             if client not in cfg.allowed_client_ids:
                 raise AuthenticationError("token was issued to a client application that is not allowed")
 

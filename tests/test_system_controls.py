@@ -56,8 +56,13 @@ def test_reapplying_migrations_is_a_no_op(database):
 def test_altered_migration_is_detected(database):
     from tests.conftest import _dsn_with
 
+    from tests.conftest import bypass_controls
+
     with psycopg.connect(_dsn_with(dbname=database), autocommit=True) as owner:
-        owner.execute("UPDATE part11.schema_migration SET sha256 = 'tampered' WHERE name = '001_audit_core.sql'")
+        with pytest.raises(psycopg.Error, match="append-only"):
+            owner.execute("UPDATE part11.schema_migration SET sha256 = 'x'")
+        bypass_controls(owner, ["part11.schema_migration"],
+                        "UPDATE part11.schema_migration SET sha256 = 'tampered' WHERE name = '001_audit_core.sql'")
     with psycopg.connect(_dsn_with(dbname=database)) as owner:
         with pytest.raises(MigrationIntegrityError, match="001_audit_core.sql"):
             apply_migrations(owner)

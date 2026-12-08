@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.6.0 (red-team round 2)
+
+A second swarm of five independent agents attacked 0.5.0: DDL change-control evasion,
+verifier evasion, regressions in the new code, concurrency and failure modes, and a fresh
+FDA documentation audit. Two agents were stopped before running tests; their concerns were
+then reproduced directly. Every confirmed finding has a regression test that the attack now
+fails (tests/test_round2_regressions.py). Database fixes ship as migration 006.
+
+| Severity | Finding | Fix |
+| --- | --- | --- |
+| High | Marking `write_audit` STRICT silently disabled DDL change control and audit writes; the manifest did not notice. | Callers never pass SQL NULL; STRICT core functions are reported; the manifest fingerprints full function definitions. |
+| High | Dropped constraints and indexes, and other structural changes made outside change control, were undetected. | Structural fingerprint of every regulated table, compared with its last audited state (CORE-SYS-010). |
+| High | Replacing a non-core helper function used by a regulated table's CHECK constraint was invisible to every check. | The structural fingerprint includes the bodies of non-core functions the table depends on. |
+| High | An unrelated slow transaction made genuine signatures fail verification permanently. | Signing takes the chain position and the signing time after its locks, so the signature and its audit entry agree. |
+| High | `rebaseline_table` could launder data edited behind the controls. | Rebaseline is refused unless the only differences are added or removed columns. |
+| Medium | A same-named event trigger with a tag filter, or a core trigger pointed at a no-op, passed the control check. | Event triggers and core triggers are checked by function and events, and fingerprinted in the manifest. |
+| Medium | The TLS requirement could be bypassed with `hostaddr`, environment variables or a service file. | All host sources checked; service files refused; encryption confirmed after connecting. |
+| Medium | The independent chain check raised false tamper alarms while the application was writing. | It reads the chain state first and checks entries up to it. |
+| Medium | A missing or emptied anchor store verified as clean; connection failures exited 1, not 2. | Both are now errors with exit status 2. |
+| Medium | Catching a database error inside an audited transaction silently lost earlier writes while reporting success. | `audited_transaction` raises when the transaction has failed. |
+| Low | Drops on tables with quoted names escaped change control; core relations could be given row level security; the migration ledger was mutable. | Drops resolved from structured addresses; core relations checked; ledger append-only. |
+| Low | Overlong comments or usernames caused server errors; deadlocks surfaced as server errors. | Rejected as signature rejections; conflicts reported as retryable (HTTP 503). |
+| Low | `auth_time` as a string or float was normalized; the Okta client allowlist rejected every Okta token. | Only positive integers accepted; Okta's `cid` claim supported. |
+
+Documentation corrected: requirements no longer claim the database refuses every
+session-level attribution or that the schema owner cannot forge signatures; matrix statuses
+for 11.10(d), (e) and (h) corrected; operational limits (chain lock, retries, throughput)
+documented; the test superuser requirement stated.
+
 ## 0.5.0 (change control and scheduled verification)
 
 | Severity | Finding | Fix |

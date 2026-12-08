@@ -1,12 +1,12 @@
 # part11-core
 
 A reusable 21 CFR Part 11 foundation for GMP-adjacent tools, built on PostgreSQL and Python.
-Controls are enforced in the database, so application code cannot bypass them. A database
+Controls are enforced in the database, so application code cannot bypass the database controls. A database
 administrator can; against that threat the design aims for detection rather than
 prevention, as described under "Verification" and in REQUIREMENTS.md, "Known limits".
 
 **Status:** increments 1 to 3 of 8 (audit trail, versioned records, identity, electronic
-signatures), plus the 0.4.0 audit and red-team hardening and 0.5.0 change control. **Not validated; not for GMP use.**
+signatures), plus the 0.4.0 to 0.6.0 audit and red-team hardening. **Not validated; not for GMP use.**
 See [docs/PART11_MATRIX.md](docs/PART11_MATRIX.md) for the clause-by-clause status.
 
 ## What it provides
@@ -74,7 +74,7 @@ def sign(rid: str, body: SignRequest, user: Principal = Depends(part11.current_u
     return {"id": part11.sign(user, "public.em_result", rid, body.version, body.meaning)}
 ```
 
-If the user's last login is older than 5 minutes, the API answers 401 with
+If the user's last login is older than 5 minutes (plus the 60 second clock-skew allowance), the API answers 401 with
 `WWW-Authenticate: Bearer error="insufficient_user_authentication", max_age="300"`. The front
 end then sends the user back to Entra ID with `prompt=login` and retries with the new token.
 `record_signatures()` returns each signature with its 21 CFR 11.50 manifestation text and
@@ -132,7 +132,7 @@ with psycopg.connect(APP_DSN) as conn:
 
 ## Running the tests
 
-Tests need a PostgreSQL 16 server where the test user can create databases and roles.
+Tests need a PostgreSQL 16 server and a superuser connection: the suite creates databases and roles, installs the DDL change-control event triggers, and simulates superuser tampering.
 
 ```bash
 pip install -e ".[test]"

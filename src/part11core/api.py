@@ -21,6 +21,7 @@ The audit actor always comes from the validated token, never from the request bo
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
@@ -32,6 +33,7 @@ from part11core.errors import (
     AuthenticationError,
     AuthorizationError,
     ReauthenticationRequired,
+    RetryableError,
     SignatureRejected,
 )
 from part11core.identity import Principal, TokenValidator, require_role
@@ -56,12 +58,38 @@ def check_dsn_security(dsn: str) -> None:
     sslmode require, verify-ca or verify-full (verify-full recommended in production).
     """
     params = psycopg.conninfo.conninfo_to_dict(dsn)
-    hosts = [h for h in str(params.get("host", "")).split(",") if h]
-    remote = [h for h in hosts if not h.startswith("/") and h not in _LOCAL_HOSTS]
-    if remote and params.get("sslmode") not in _TLS_MODES:
+    if "service" in params:
+        raise ValueError("service= connections cannot be checked before connecting; give host and sslmode explicitly")
+    targets = [h for key in ("host", "hostaddr") for h in str(params.get(key, "")).split(",") if h]
+    targets += [h for env in ("PGHOST", "PGHOSTADDR") for h in os.environ.get(env, "").split(",") if h]
+    remote = [h for h in targets if not h.startswith("/") and h not in _LOCAL_HOSTS]
+    sslmode = params.get("sslmode") or os.environ.get("PGSSLMODE")
+    if remote and sslmode not in _TLS_MODES:
         raise ValueError(
             f"database host {remote[0]!r} needs sslmode=verify-full (or require/verify-ca)"
         )
+
+
+def assert_connection_secure(conn: psycopg.Connection) -> None:
+    """After connecting, confirm a network connection really uses TLS (CORE-SYS-007).
+
+    This catches anything the DSN check cannot see, such as a service file or defaults.
+    """
+    info = conn.info
+    target = getattr(info, "hostaddr", "") or info.host or ""
+    if target.startswith("/") or target in _LOCAL_HOSTS:
+        return
+    if not conn.pgconn.ssl_in_use:
+        conn.close()
+        raise ValueError(f"connection to {target!r} is not encrypted; TLS is required")
+
+
+def connect(dsn: str, **kwargs) -> psycopg.Connection:
+    """Open a connection that is refused unless it is local or encrypted."""
+    check_dsn_security(dsn)
+    conn = psycopg.connect(dsn, **kwargs)
+    assert_connection_secure(conn)
+    return conn
 
 
 class Part11:
@@ -109,7 +137,7 @@ class Part11:
     @contextmanager
     def audited(self, user: Principal, reason: str | None = None) -> Iterator[psycopg.Connection]:
         """Open a connection and a transaction attributed to the authenticated user."""
-        with psycopg.connect(self.dsn) as conn:
+        with connect(self.dsn) as conn:
             with audited_transaction(conn, actor=user.actor, reason=reason):
                 yield conn
 
@@ -128,7 +156,7 @@ class Part11:
         to send the user back to the identity provider with ``prompt=login`` and
         ``max_age=0`` before retrying.
         """
-        with psycopg.connect(self.dsn) as conn:
+        with connect(self.dsn) as conn:
             try:
                 return sign_record(
                     conn, user, table, record_id, expected_version, meaning, comment,
@@ -149,6 +177,10 @@ class Part11:
             except AuthorizationError as exc:
                 security_log.warning("signature refused: actor=%r %r", user.actor, str(exc))
                 raise HTTPException(status.HTTP_403_FORBIDDEN, "forbidden") from None
+            except RetryableError as exc:
+                security_log.info("signature conflict, retry advised: actor=%r", user.actor)
+                raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, str(exc),
+                                    headers={"Retry-After": "1"}) from None
             except SignatureRejected as exc:
                 # The detail goes only to an authenticated user holding the signing role, who
                 # needs it to act (for example, reload a record that changed).

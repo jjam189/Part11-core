@@ -55,14 +55,22 @@ def audited_transaction(
         # earlier transaction or set for the whole session (CORE-AUD-002).
         conn.execute(
             "SELECT set_config('part11.actor', %s, true), set_config('part11.reason', %s, true),"
-            " set_config('part11.txid', txid_current()::text, true)",
+            " set_config('part11.txid', txid_current()::text, true),"
+            # An audited transaction holds the chain lock, which blocks every other writer;
+            # abandon it after 30 idle seconds rather than block the system indefinitely.
+            " set_config('idle_in_transaction_session_timeout', '30000', true)",
             (actor.strip(), (reason or "").strip()),
         )
         yield conn
+        if conn.info.transaction_status == TransactionStatus.INERROR:
+            # A database error was caught inside the block; PostgreSQL would turn the commit
+            # into a silent rollback. Make the lost writes visible instead.
+            raise AuditContextError("the transaction failed and was rolled back; nothing was saved")
 
 
 def _has_control_chars(text: str) -> bool:
-    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
+    """C0 and C1 control characters, matching PostgreSQL's [[:cntrl:]] class."""
+    return any(ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text)
 
 
 def verify_audit_chain(conn: psycopg.Connection) -> list[ChainProblem]:

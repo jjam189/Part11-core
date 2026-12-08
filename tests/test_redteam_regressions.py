@@ -338,7 +338,7 @@ def test_swapped_verifier_cannot_hide_an_edit(app_conn, owner_conn):
     )
     assert verify_audit_chain(app_conn) == []  # the stub hides it
     assert [p.entry_id for p in verify_chain_independently(app_conn)] == [base + 2]
-    assert any(p.function.startswith("part11.verify_audit_chain") for p in verify_function_integrity(app_conn))
+    assert any(p.function.startswith("function part11.verify_audit_chain") for p in verify_function_integrity(app_conn))
 
 
 @pytest.mark.req("CORE-SYS-006")

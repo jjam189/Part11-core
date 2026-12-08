@@ -27,7 +27,7 @@ from datetime import datetime, timezone
 import psycopg
 
 from part11core.anchors import JsonlAnchorStore, create_anchor, verify_anchors
-from part11core.api import check_dsn_security
+from part11core.api import check_dsn_security, connect
 from part11core.db import verify_audit_chain
 from part11core.integrity import verify_chain_independently, verify_function_integrity
 from part11core.review import verify_controls, verify_records
@@ -43,7 +43,15 @@ def _checks(anchor_path: str | None) -> list[tuple[str, Callable[[psycopg.Connec
     ]
     if anchor_path:
         store = JsonlAnchorStore(anchor_path)
-        checks.append(("anchors", lambda conn: verify_anchors(conn, store.load())))
+
+        def anchors(conn):
+            loaded = store.load()
+            if not loaded:
+                # Anchoring is configured, so a missing or emptied store is itself a finding
+                raise RuntimeError(f"anchor store {anchor_path!r} is missing or empty")
+            return verify_anchors(conn, loaded)
+
+        checks.append(("anchors", anchors))
     return checks
 
 
@@ -54,7 +62,15 @@ def _jsonable(item):
 def run_verify(dsn: str, anchor_path: str | None) -> tuple[int, dict]:
     report: dict = {"checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "checks": {}}
     status = 0
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    if not anchor_path:
+        report["warnings"] = ["no anchor store given: rewrites of history by a database superuser cannot be detected"]
+    try:
+        conn = connect(dsn, autocommit=True)
+    except (psycopg.Error, ValueError) as exc:
+        report["ok"] = False
+        report["error"] = f"cannot connect: {type(exc).__name__}: {exc}"
+        return 2, report
+    with conn:
         conn.execute("SET default_transaction_read_only = on")
         for name, check in _checks(anchor_path):
             try:
@@ -70,7 +86,7 @@ def run_verify(dsn: str, anchor_path: str | None) -> tuple[int, dict]:
 
 
 def run_anchor(dsn: str, anchor_path: str) -> tuple[int, dict]:
-    with psycopg.connect(dsn, autocommit=True) as conn:
+    with connect(dsn, autocommit=True) as conn:
         anchor = create_anchor(conn, JsonlAnchorStore(anchor_path))
     return 0, {"anchored": _jsonable(anchor) if anchor else None}
 

@@ -22,8 +22,8 @@ from datetime import datetime, timezone
 import psycopg
 
 from part11core import errors
-from part11core.db import audited_transaction
-from part11core.errors import ReauthenticationRequired, SignatureRejected
+from part11core.db import _has_control_chars, audited_transaction
+from part11core.errors import ReauthenticationRequired, RetryableError, SignatureRejected
 from part11core.identity import AuthorizationError, Principal, require_role
 
 # Which app role may sign with which meaning. Override per client as needed.
@@ -77,6 +77,14 @@ def sign_record(
     require_role(signer, *roles)
     if signer.printed_name is None:
         raise SignatureRejected("the token carries no name claim; a printed name is required to sign")
+    # Validate here what the database would otherwise refuse with a raw constraint error
+    for label, value, limit in (("printed name", signer.printed_name, 256),
+                                ("username", signer.username, 256),
+                                ("comment", comment or "", 2000)):
+        if len(value) > limit:
+            raise SignatureRejected(f"the {label} exceeds {limit} characters")
+        if label != "comment" and _has_control_chars(value):
+            raise SignatureRejected(f"the {label} contains control characters")
 
     auth_time = (
         datetime.fromtimestamp(signer.auth_time, tz=timezone.utc) if signer.auth_time else None
@@ -98,9 +106,13 @@ def sign_record(
     except psycopg.Error as exc:
         if exc.sqlstate in (errors.REAUTH_REQUIRED, errors.AUTHENTICATION_REUSED):
             raise ReauthenticationRequired(window or 0) from None
-        if errors.is_control_error(exc.sqlstate):
+        if errors.is_control_error(exc.sqlstate) or (exc.sqlstate or "").startswith("23"):
             raise SignatureRejected(exc.diag.message_primary or str(exc)) from None
+        if isinstance(exc, (psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected)):
+            raise RetryableError("the signature conflicted with a concurrent change; retry") from None
         raise
+    if row is None or row[0] is None:  # never report a signature that was not created
+        raise SignatureRejected("the signing function returned no signature")
     return str(row[0])
 
 
