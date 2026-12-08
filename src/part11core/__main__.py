@@ -30,7 +30,7 @@ from part11core.anchors import JsonlAnchorStore, create_anchor, verify_anchors
 from part11core.api import check_dsn_security, connect
 from part11core.db import verify_audit_chain
 from part11core.integrity import verify_chain_independently, verify_function_integrity
-from part11core.review import verify_controls, verify_records
+from part11core.review import verify_controls, verify_deployment, verify_records
 
 
 def _checks(anchor_path: str | None) -> list[tuple[str, Callable[[psycopg.Connection], list]]]:
@@ -49,7 +49,7 @@ def _checks(anchor_path: str | None) -> list[tuple[str, Callable[[psycopg.Connec
             if not loaded:
                 # Anchoring is configured, so a missing or emptied store is itself a finding
                 raise RuntimeError(f"anchor store {anchor_path!r} is missing or empty")
-            return verify_anchors(conn, loaded)
+            return verify_anchors(conn, loaded, recompute=False)  # chain is checked separately
 
         checks.append(("anchors", anchors))
     return checks
@@ -72,6 +72,11 @@ def run_verify(dsn: str, anchor_path: str | None) -> tuple[int, dict]:
         return 2, report
     with conn:
         conn.execute("SET default_transaction_read_only = on")
+        # Deployment hardening is advisory: reported, but it does not change the exit status
+        try:
+            report["deployment"] = [_jsonable(w) for w in verify_deployment(conn)]
+        except Exception as exc:
+            report["deployment"] = [f"could not check deployment: {type(exc).__name__}: {exc}"]
         for name, check in _checks(anchor_path):
             try:
                 problems = check(conn)
@@ -86,9 +91,12 @@ def run_verify(dsn: str, anchor_path: str | None) -> tuple[int, dict]:
 
 
 def run_anchor(dsn: str, anchor_path: str) -> tuple[int, dict]:
-    with connect(dsn, autocommit=True) as conn:
-        anchor = create_anchor(conn, JsonlAnchorStore(anchor_path))
-    return 0, {"anchored": _jsonable(anchor) if anchor else None}
+    try:
+        with connect(dsn, autocommit=True) as conn:
+            anchor = create_anchor(conn, JsonlAnchorStore(anchor_path))
+    except (psycopg.Error, ValueError, OSError) as exc:
+        return 2, {"ok": False, "error": f"cannot anchor: {type(exc).__name__}: {exc}"}
+    return 0, {"ok": True, "anchored": _jsonable(anchor) if anchor else None}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -101,7 +109,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.dsn:
         parser.error("a DSN is required (--dsn or PART11_DSN)")
-    check_dsn_security(args.dsn)
+    try:
+        check_dsn_security(args.dsn)
+    except ValueError as exc:  # a refused connection is a check that could not run: exit 2
+        print(json.dumps({"ok": False, "error": f"refused: {exc}"}, indent=2))
+        return 2
 
     if args.command == "verify":
         status, report = run_verify(args.dsn, args.anchors)

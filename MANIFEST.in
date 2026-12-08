@@ -1,0 +1,8 @@
+# The source distribution must be able to reproduce the validation evidence
+include README.md REQUIREMENTS.md CHANGELOG.md conftest.py
+recursive-include docs *
+recursive-include scripts *.py
+recursive-include tests *.py
+recursive-include src/part11core/migrations *.sql
+include src/part11core/function_manifest.json
+global-exclude __pycache__ *.pyc

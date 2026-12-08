@@ -6,7 +6,7 @@ administrator can; against that threat the design aims for detection rather than
 prevention, as described under "Verification" and in REQUIREMENTS.md, "Known limits".
 
 **Status:** increments 1 to 3 of 8 (audit trail, versioned records, identity, electronic
-signatures), plus the 0.4.0 to 0.6.0 audit and red-team hardening. **Not validated; not for GMP use.**
+signatures), plus the 0.4.0 to 0.7.0 audit and red-team hardening. **Not validated; not for GMP use.**
 See [docs/PART11_MATRIX.md](docs/PART11_MATRIX.md) for the clause-by-clause status.
 
 ## What it provides
@@ -129,6 +129,61 @@ with psycopg.connect(APP_DSN) as conn:
         conn.execute("UPDATE em_result SET cfu = 3 WHERE id = %s", (record_id,))
     assert verify_audit_chain(conn) == []
 ```
+
+## Deployment requirements
+
+The software controls assume a deployment that does its part. Each item below is checked in
+client validation, and the first two are reported by `verify_deployment`.
+
+- **Supported versions:** PostgreSQL 16 only (the shipped function manifest is tied to its
+  catalog output) and Python 3.11 or later. Upgrades are supported from 0.6.0 onward.
+- **Roles:** a dedicated NOLOGIN schema-owner role, assumed only through audited break-glass
+  `SET ROLE`; a separate application login role in `part11_app`; a read-only identity for
+  scheduled verification.
+- **Installation privileges:** the migrations need the database owner (for revoking
+  temporary-object rights) and a superuser once, to install the DDL change-control event
+  triggers.
+- **Database audit logging:** pgaudit or the cloud equivalent, shipped to storage the
+  database administrators cannot change. This is the only control that detects a forgery by
+  the schema owner (see REQUIREMENTS.md, Known limits).
+- **Anchors:** a write-once store (S3 Object Lock or Azure immutable storage) written on a
+  schedule by an identity with no database administration rights.
+- **Scheduled verification:** `python -m part11core verify --anchors ...` at least daily,
+  alerting on any non-zero exit status.
+- **Backups:** physical backups with point-in-time recovery. A logical dump and restore into
+  a new database breaks the registry's link to its tables.
+- **Sessions:** audited transactions are abandoned after 30 idle seconds; callers should
+  retry serialization failures and deadlocks (the API answers 503 with Retry-After).
+
+## Error codes
+
+Every control refuses with a SQLSTATE in the P1xxx range (see `part11core/errors.py`).
+
+| Code | Meaning |
+| --- | --- |
+| P1101 | No user is attributed to the current transaction |
+| P1102 | A reason for change is required |
+| P1103 | Append-only object (audit trail, signatures, registry, ledger) |
+| P1104 | A record cannot be created in a deleted state |
+| P1105 | A deleted record cannot be changed |
+| P1106 | A record ID cannot be changed |
+| P1107 | Hard deletion or truncation of a regulated table |
+| P1108 | Chain state missing; audited writes blocked |
+| P1201 | Printed name required to sign |
+| P1202 | Unknown signature meaning |
+| P1203 | Re-authentication required to sign |
+| P1204 | Not a registered regulated table |
+| P1205 | Record not found |
+| P1206 | A deleted record cannot be signed |
+| P1207 | Record changed since it was displayed |
+| P1208 | Separation of duties |
+| P1209 | Already signed with this meaning |
+| P1210 | Authentication already used for a signature |
+| P1211 | Signature settings invalid; signing disabled |
+| P1212 | Signatures only through sign_record |
+| P1301 | Table registration refused |
+| P1302 | Rebaseline refused |
+| P1303 | Schema change would add a dependency on a non-core function |
 
 ## Running the tests
 

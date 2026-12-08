@@ -33,6 +33,7 @@ SIGNATURE_INSERT_GUARD = "P1212"
 # Registration and schema maintenance
 REGISTRATION_REFUSED = "P1301"
 REBASELINE_REFUSED = "P1302"
+NON_CORE_DEPENDENCY = "P1303"
 
 
 def is_control_error(sqlstate: str | None) -> bool:

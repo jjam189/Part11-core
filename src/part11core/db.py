@@ -127,8 +127,15 @@ def apply_migrations(conn: psycopg.Connection) -> list[str]:
         conn.execute("REVOKE ALL ON part11.schema_migration FROM PUBLIC")
         applied = dict(conn.execute("SELECT name, sha256 FROM part11.schema_migration").fetchall())
 
+    shipped = _migration_files()
+    unknown = sorted(set(applied) - {name for name, _ in shipped})
+    if unknown:
+        raise MigrationIntegrityError(
+            f"this database was migrated by a newer or different version ({', '.join(unknown)})"
+        )
+
     newly_applied: list[str] = []
-    for name, sql in _migration_files():
+    for name, sql in shipped:
         digest = _sha256(sql)
         if name in applied:
             if applied[name] != digest:

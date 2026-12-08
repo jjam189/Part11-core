@@ -25,6 +25,9 @@ APP_ROLE = "part11_test_app"
 APP_PASSWORD = "test-only-password"
 
 EXAMPLE_TABLE = """
+SELECT set_config('part11.actor', 'dba@client.example', true),
+       set_config('part11.reason', 'Register the EM results table (test fixture)', true),
+       set_config('part11.txid', txid_current()::text, true);
 CREATE TABLE public.em_result (
     id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
     location    text NOT NULL,

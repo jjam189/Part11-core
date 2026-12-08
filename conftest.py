@@ -1,29 +1,72 @@
-"""Root conftest: requirement traceability output (--trace-out)."""
+"""Root conftest: requirement traceability output (--trace-out).
+
+The trace file is validation evidence, so it records what produced it (package version, git
+commit, Python, PostgreSQL, UTC time) and the worst outcome of every phase of each test:
+a test that passes but fails during cleanup is recorded as failed.
+"""
 
 from __future__ import annotations
 
 import csv
+import os
+import platform
+import subprocess
+from datetime import datetime, timezone
 
 import pytest
 
-# ---------------------------------------------------------------------------
-# Requirement traceability
-# ---------------------------------------------------------------------------
+_RANK = {"passed": 0, "skipped": 1, "failed": 2}
+_outcomes: dict[str, str] = {}
+_requirements: dict[str, list[str]] = {}
+
+
 def pytest_addoption(parser):
     parser.addoption("--trace-out", default=None, help="write requirement trace CSV here")
-
-
-_results: list[tuple[str, str, str]] = []
 
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     outcome = yield
     report = outcome.get_result()
-    if report.when == "call" or (report.when == "setup" and report.outcome != "passed"):
-        for marker in item.iter_markers(name="req"):
-            for req_id in marker.args:
-                _results.append((req_id, item.nodeid, report.outcome))
+    ids = [req for marker in item.iter_markers(name="req") for req in marker.args]
+    if not ids:
+        return
+    _requirements[item.nodeid] = ids
+    previous = _outcomes.get(item.nodeid, "passed")
+    current = report.outcome if report.when == "call" or report.outcome != "passed" else "passed"
+    _outcomes[item.nodeid] = max(previous, current, key=_RANK.__getitem__)
+
+
+def _environment() -> list[tuple[str, str]]:
+    def git(*args: str) -> str:
+        try:
+            return subprocess.run(["git", *args], capture_output=True, text=True, timeout=5,
+                                  cwd=os.path.dirname(__file__)).stdout.strip() or "unknown"
+        except (OSError, subprocess.SubprocessError):
+            return "unknown"
+
+    try:
+        import psycopg
+
+        from tests.conftest import ADMIN_DSN
+
+        with psycopg.connect(ADMIN_DSN) as conn:
+            server = conn.execute("SHOW server_version").fetchone()[0]
+    except Exception as exc:  # evidence of what failed is better than no line at all
+        server = f"unavailable ({type(exc).__name__})"
+
+    from part11core import __version__
+
+    dirty = git("status", "--porcelain")
+    return [
+        ("generated_at_utc", datetime.now(timezone.utc).isoformat(timespec="seconds")),
+        ("part11core_version", __version__),
+        ("git_commit", git("rev-parse", "HEAD")),
+        ("git_tree_clean", {"": "yes", "unknown": "unknown"}.get(dirty, "no")),
+        ("python", platform.python_version()),
+        ("postgresql", server),
+        ("platform", platform.platform()),
+    ]
 
 
 def pytest_sessionfinish(session, exitstatus):
@@ -32,6 +75,9 @@ def pytest_sessionfinish(session, exitstatus):
         return
     with open(path, "w", newline="", encoding="utf-8") as fh:
         writer = csv.writer(fh)
+        for key, value in _environment():
+            writer.writerow([f"# {key}", value])
         writer.writerow(["requirement", "test", "result"])
-        for row in sorted(_results):
+        rows = sorted((req, nodeid, _outcomes[nodeid]) for nodeid, reqs in _requirements.items() for req in reqs)
+        for row in rows:
             writer.writerow(row)

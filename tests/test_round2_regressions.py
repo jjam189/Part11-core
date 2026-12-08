@@ -102,20 +102,29 @@ def test_structural_change_outside_change_control_is_reported(app_conn, owner_co
     assert any("table structure differs" in p for p in problems(app_conn))
 
 
-@pytest.mark.req("CORE-SYS-010")
-def test_unattributed_index_drop_by_owner_is_reported(app_conn, owner_conn):
+@pytest.mark.req("CORE-SYS-008")
+def test_unattributed_index_drop_is_rolled_back(app_conn, owner_conn):
     owner_ddl(owner_conn, "CREATE UNIQUE INDEX em_loc_uq ON public.em_result (location)")
-    owner_conn.execute("DROP INDEX public.em_loc_uq")  # index addresses carry no table name
-    assert any("table structure differs" in p for p in problems(app_conn))
+    with pytest.raises(psycopg.Error, match="no user is attributed"):
+        owner_conn.execute("DROP INDEX public.em_loc_uq")
+    owner_ddl(owner_conn, "DROP INDEX public.em_loc_uq", reason="CC-11: remove unused index")
+    assert verify_controls(app_conn) == []
 
 
 @pytest.mark.req("CORE-SYS-010")
-def test_replaced_check_helper_outside_the_core_is_reported(app_conn, owner_conn):
-    owner_conn.execute("CREATE FUNCTION public.cfu_in_spec(v int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT v <= 100 $$")
-    owner_ddl(owner_conn, "ALTER TABLE public.em_result ADD CONSTRAINT cfu_spec CHECK (public.cfu_in_spec(cfu))")
-    assert verify_controls(app_conn) == []
-    owner_conn.execute("CREATE OR REPLACE FUNCTION public.cfu_in_spec(v int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT true $$")
-    assert any("table structure differs" in p for p in problems(app_conn))
+def test_dependency_on_a_custom_helper_is_refused_and_reported(app_conn, owner_conn):
+    """A helper's own helpers are invisible to PostgreSQL's dependency tracking, so regulated
+    tables may depend only on built-in and core functions."""
+    owner_conn.execute("CREATE FUNCTION public.cfu_limit() RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT 100 $$")
+    owner_conn.execute(
+        "CREATE FUNCTION public.cfu_in_spec(v int) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT v <= public.cfu_limit() $$"
+    )
+    with pytest.raises(psycopg.Error, match="would depend on functions outside"):
+        owner_ddl(owner_conn, "ALTER TABLE public.em_result ADD CONSTRAINT cfu_spec CHECK (public.cfu_in_spec(cfu))")
+    superuser_attack(owner_conn, "ALTER TABLE public.em_result ADD CONSTRAINT cfu_spec CHECK (public.cfu_in_spec(cfu))")
+    found = problems(app_conn)
+    assert any("depends on functions outside" in p for p in found)
+    assert any("table structure differs" in p for p in found)
 
 
 @pytest.mark.req("CORE-SYS-008")
@@ -124,7 +133,7 @@ def test_drops_on_quoted_table_names_are_controlled(app_conn, owner_conn):
         'CREATE TABLE public."EmResult" (id uuid PRIMARY KEY DEFAULT gen_random_uuid(),'
         ' version integer NOT NULL DEFAULT 1, is_deleted boolean NOT NULL DEFAULT false)'
     )
-    owner_conn.execute("SELECT part11.register_table('public.\"EmResult\"')")
+    owner_ddl(owner_conn, "SELECT part11.register_table('public.\"EmResult\"')", reason="CC-12: register EmResult")
     with pytest.raises(psycopg.Error, match="no user is attributed"):
         owner_conn.execute('DROP TRIGGER part11_no_delete ON public."EmResult"')
 
@@ -216,13 +225,17 @@ def test_caught_error_inside_audited_transaction_is_not_reported_as_success(app_
 
 @pytest.mark.req("CORE-AUD-012")
 def test_independent_verifier_has_no_false_alarms_under_write_load(database, app_conn):
-    stop = threading.Event()
+    stop, errors, writes = threading.Event(), [], []
 
     def writer():
-        with psycopg.connect(app_dsn(database), autocommit=True) as conn:
-            while not stop.is_set():
-                with audited_transaction(conn, TECH):
-                    conn.execute("INSERT INTO em_result (location, cfu) VALUES ('load', 1)")
+        try:
+            with psycopg.connect(app_dsn(database), autocommit=True) as conn:
+                while not stop.is_set():
+                    with audited_transaction(conn, TECH):
+                        conn.execute("INSERT INTO em_result (location, cfu) VALUES ('load', 1)")
+                    writes.append(1)
+        except BaseException as exc:  # surfaced below, never swallowed
+            errors.append(exc)
 
     threads = [threading.Thread(target=writer) for _ in range(3)]
     for t in threads:
@@ -234,6 +247,8 @@ def test_independent_verifier_has_no_false_alarms_under_write_load(database, app
         stop.set()
         for t in threads:
             t.join(10)
+    assert errors == []
+    assert len(writes) > 15  # the check really ran under load
 
 
 # ---------------------------------------------------------------------------
@@ -286,3 +301,13 @@ def test_okta_client_allowlist_uses_cid():
     token = make_token(iss=cfg.issuer, aud="api://part11", uid="00u1abcd", tid=None, scp=["openid"], cid="0oa-web-app")
     assert v.validate(token).actor == "00u1abcd"
     assert CONFIG  # Entra preset untouched
+
+
+@pytest.mark.req("CORE-SYS-006")
+def test_committed_schema_snapshot_matches_a_clean_install(owner_conn):
+    from pathlib import Path
+
+    from part11core.integrity import schema_snapshot
+
+    committed = (Path(__file__).resolve().parents[1] / "docs" / "SCHEMA_SNAPSHOT.sql").read_text()
+    assert schema_snapshot(owner_conn) == committed, "run scripts/build_manifest.py and commit the result"

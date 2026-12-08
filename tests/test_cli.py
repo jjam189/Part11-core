@@ -47,6 +47,21 @@ def test_verify_reports_a_check_that_cannot_run(database, app_conn, owner_conn, 
 
 
 @pytest.mark.req("CORE-SYS-009", "CORE-SYS-007")
-def test_cli_refuses_unencrypted_remote_database():
-    with pytest.raises(ValueError, match="sslmode"):
-        main(["verify", "--dsn", "host=db.client.internal dbname=x"])
+def test_cli_refuses_unencrypted_remote_database(capsys):
+    assert main(["verify", "--dsn", "host=db.client.internal dbname=x"]) == 2
+    assert "sslmode" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.req("CORE-SYS-009")
+def test_anchor_connection_failure_exits_2(capsys, tmp_path):
+    assert main(["anchor", "--dsn", "host=/tmp port=5433 dbname=does_not_exist user=nobody",
+                 "--anchors", str(tmp_path / "a.jsonl")]) == 2
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+
+@pytest.mark.req("CORE-SYS-011")
+def test_verify_reports_deployment_warnings_without_failing(database, app_conn, capsys):
+    status, report = run(capsys, "verify", "--dsn", _dsn_with(dbname=database, user=APP_ROLE, password=APP_PASSWORD))
+    assert status == 0  # advisory only
+    warnings = " ".join(w["warning"] for w in report["deployment"])
+    assert "superuser" in warnings and "NOLOGIN" in warnings  # the test owner is a login superuser

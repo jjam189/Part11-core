@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.7.0 (red-team round 3)
+
+Round 3 attacked 0.6.0 from five angles: the application role and API, superuser detection,
+a non-superuser schema owner, upgrading live databases, and an independent code review.
+The non-superuser owner agent was stopped by a safety check before testing, so that scenario
+was tested directly. Every confirmed finding has a regression test that the attack now
+fails (tests/test_round3_regressions.py); the round-3 attack suites were rerun against the
+fixes. Database fixes ship as migration 007.
+
+| Severity | Source | Finding | Fix |
+| --- | --- | --- | --- |
+| High | Superuser | A custom CHECK helper calling a second helper could be subverted by swapping the inner one, invisible to every check. | Regulated tables may depend only on built-in and core functions: refused at registration and at DDL time, and reported by the control check. |
+| High | Code review | Configuration changed behind the controls (for example deleting separation-of-duties rules) went unnoticed; seed configuration was never audited. | Seed configuration baselined in the audit trail; configuration reconciled against its newest audited state. |
+| Medium | Application | Two tables could share a registered name (dotted names, or drop and recreate), sharing history and signatures. | Names are quoted identifiers, unique, and never reused once they have history. |
+| Medium | Upgrade | A signature on a version created by an approved rebaseline never verified. | Rebaselined content counts as audited content for verification. |
+| Medium | Code review | Dropping an index on a regulated table was detected but not change-controlled. | Index drops resolved through the audited structure and controlled. |
+| Medium | Owner (direct test) | The schema owner can forge an audit entry or signature with ordinary writes, undetectable in the database; the docs called this detectable. | Known limits corrected; deployment requirements state the external control; `verify_deployment` warns on owners that can log in or are superusers. |
+| Low | Application, code review | Malformed record IDs, out-of-range versions or unknown tables caused server errors when signing. | Validated and rejected as signature refusals. |
+| Low | Application | Unlogged tables and money columns could be registered. | Refused. |
+| Low | Code review | Registering a table left no audit entry. | Registration requires attribution and is audited. |
+| Low | Code review | The migration runner accepted a database migrated by a newer version. | Refused. |
+| Low | Code review | The CLI exited 1 for refused or failed connections; chain problems were reported twice. | Exit 2; anchors no longer repeat the chain check. |
+| Low | Code review | Signing scanned the whole table; the independent verifier loaded the whole trail into memory. | Primary-key lookup; streaming server-side cursor. |
+| Low | Code review | The effective schema was hard to reconstruct from layered migrations. | docs/SCHEMA_SNAPSHOT.sql, generated and checked by a test. |
+| Low | Code review | Packaging and CI gaps: sdist could not run its tests; CI tested one Python on an editable install; trace evidence lacked provenance. | sdist includes tests and docs; CI builds and installs the wheel on Python 3.11 to 3.13 against pinned PostgreSQL 16.6 with lint; the trace records version, commit, environment and cleanup failures. |
+
+Upgrade path: databases at 0.6.0 upgrade cleanly. Data written by pre-0.6.0 development
+releases in non-UTC sessions does not reconcile after upgrade; those releases were never
+deployed, and 0.6.0 is the earliest supported upgrade source.
+
 ## 0.6.0 (red-team round 2)
 
 A second swarm of five independent agents attacked 0.5.0: DDL change-control evasion,

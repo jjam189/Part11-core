@@ -27,7 +27,7 @@ def test_configuration_changes_are_audited(owner_conn, app_conn):
         owner_conn.execute("INSERT INTO part11.signature_meaning VALUES ('WITNESSED', 'Witnessed')")
     rows = app_conn.execute(
         "SELECT table_name, record_id, actor, reason, old_data ->> 'value', new_data ->> 'value'"
-        " FROM part11.audit_log WHERE action = 'CONFIG' ORDER BY id"
+        " FROM part11.audit_log WHERE action = 'CONFIG' AND actor = %s ORDER BY id", (ADMIN,)
     ).fetchall()
     assert rows[0] == (
         "part11.setting", "signature_reauth_seconds", ADMIN,

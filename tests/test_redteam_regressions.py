@@ -307,11 +307,13 @@ def test_foreign_trigger_on_regulated_table_is_reported(app_conn, owner_conn):
     owner_conn.execute(
         "CREATE FUNCTION public.freeze() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.version := 1; RETURN NEW; END $$"
     )
-    owner_ddl(
-        owner_conn,
-        "CREATE TRIGGER zz_freeze BEFORE UPDATE ON public.em_result FOR EACH ROW EXECUTE FUNCTION public.freeze()",
-    )
-    assert any("unexpected trigger zz_freeze" in p.problem for p in verify_controls(app_conn))
+    ddl = "CREATE TRIGGER zz_freeze BEFORE UPDATE ON public.em_result FOR EACH ROW EXECUTE FUNCTION public.freeze()"
+    with pytest.raises(psycopg.Error, match="would depend on functions outside"):
+        owner_ddl(owner_conn, ddl)  # refused even under change control
+    superuser_attack(owner_conn, ddl)
+    found = [p.problem for p in verify_controls(app_conn)]
+    assert any("unexpected trigger zz_freeze" in p for p in found)
+    assert any("depends on functions outside" in p for p in found)
 
 
 # ---------------------------------------------------------------------------

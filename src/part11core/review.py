@@ -96,3 +96,31 @@ def rebaseline_table(conn: psycopg.Connection, table: str) -> int:
     as the schema owner, with the change control reference as the reason. Returns the number
     of records rebaselined."""
     return conn.execute("SELECT part11.rebaseline_table(%s::regclass)", (table,)).fetchone()[0]
+
+
+@dataclass(frozen=True)
+class DeploymentWarning:
+    item: str
+    warning: str
+
+
+def verify_deployment(conn: psycopg.Connection) -> list[DeploymentWarning]:
+    """Advisory checks on how the database is deployed (CORE-SYS-011).
+
+    These do not prove tampering; they flag set-ups that weaken the controls' guarantees:
+    a schema owner people can log in as directly, or a superuser schema owner.
+    """
+    warnings: list[DeploymentWarning] = []
+    owner = conn.execute(
+        "SELECT r.rolname, r.rolcanlogin, r.rolsuper FROM pg_namespace n"
+        " JOIN pg_roles r ON r.oid = n.nspowner WHERE n.nspname = 'part11'"
+    ).fetchone()
+    if owner is None:
+        return [DeploymentWarning("part11", "core schema not found")]
+    name, can_login, is_super = owner
+    if is_super:
+        warnings.append(DeploymentWarning(name, "the core schema is owned by a superuser; use a dedicated NOLOGIN owner role"))
+    if can_login:
+        warnings.append(DeploymentWarning(
+            name, "the core schema owner can log in directly; make it NOLOGIN and use it only through audited break-glass SET ROLE"))
+    return warnings

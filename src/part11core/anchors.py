@@ -72,7 +72,7 @@ def create_anchor(conn: psycopg.Connection, store: AnchorStore) -> Anchor | None
     return anchor
 
 
-def verify_anchors(conn: psycopg.Connection, anchors: list[Anchor]) -> list[ChainProblem]:
+def verify_anchors(conn: psycopg.Connection, anchors: list[Anchor], recompute: bool = True) -> list[ChainProblem]:
     """Check every anchor against the database. An empty list means no anchored history changed."""
     problems: list[ChainProblem] = []
     if not anchors:
@@ -92,9 +92,12 @@ def verify_anchors(conn: psycopg.Connection, anchors: list[Anchor]) -> list[Chai
 
     # Recompute the chain in Python too: a superuser could edit an anchored entry's content
     # and swap the database's verifier or hash function so the edit looks clean.
-    from part11core.integrity import verify_chain_independently
+    # Pass recompute=False only when the caller runs verify_chain_independently itself (as the
+    # command-line tool does), to avoid reporting each chain problem twice.
+    if recompute:
+        from part11core.integrity import verify_chain_independently
 
-    problems.extend(verify_chain_independently(conn))
+        problems.extend(verify_chain_independently(conn))
 
     head = audit_chain_head(conn)
     newest_anchor = max(ids)

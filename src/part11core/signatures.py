@@ -77,7 +77,13 @@ def sign_record(
     require_role(signer, *roles)
     if signer.printed_name is None:
         raise SignatureRejected("the token carries no name claim; a printed name is required to sign")
-    # Validate here what the database would otherwise refuse with a raw constraint error
+    # Validate here what the database would otherwise refuse with a raw error (CORE-SIG-012)
+    if not isinstance(expected_version, int) or isinstance(expected_version, bool) \
+            or not 1 <= expected_version <= 2**31 - 1:
+        raise SignatureRejected("the record version must be a positive integer")
+    record_id = str(record_id)
+    if not 1 <= len(record_id) <= 256 or not record_id.isprintable():
+        raise SignatureRejected("the record ID is empty, too long or contains control characters")
     for label, value, limit in (("printed name", signer.printed_name, 256),
                                 ("username", signer.username, 256),
                                 ("comment", comment or "", 2000)):
@@ -106,7 +112,9 @@ def sign_record(
     except psycopg.Error as exc:
         if exc.sqlstate in (errors.REAUTH_REQUIRED, errors.AUTHENTICATION_REUSED):
             raise ReauthenticationRequired(window or 0) from None
-        if errors.is_control_error(exc.sqlstate) or (exc.sqlstate or "").startswith("23"):
+        # Control refusals, constraint violations (23), invalid input (22) and unknown objects
+        # or functions (42) are all refusals of this signature, never server errors
+        if errors.is_control_error(exc.sqlstate) or (exc.sqlstate or "")[:2] in ("22", "23", "42"):
             raise SignatureRejected(exc.diag.message_primary or str(exc)) from None
         if isinstance(exc, (psycopg.errors.SerializationFailure, psycopg.errors.DeadlockDetected)):
             raise RetryableError("the signature conflicted with a concurrent change; retry") from None
