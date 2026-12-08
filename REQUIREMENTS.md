@@ -1,7 +1,7 @@
-# Part 11 Core Requirements (v0.2, draft)
+# Part 11 Core Requirements (v0.3, draft)
 
-Status: draft covering increments 1 and 2 (audit trail, versioned records, identity). Electronic
-signatures, exports and workflow are later increments.
+Status: draft covering increments 1 to 3 (audit trail, versioned records, identity, electronic
+signatures). Workflow, exports and deployment are later increments.
 
 Every requirement is tested by at least one automated test tagged with its ID. Run
 `pytest --trace-out traceability.csv` to produce the requirement-to-test trace.
@@ -38,6 +38,20 @@ Every requirement is tested by at least one automated test tagged with its ID. R
 | CORE-IAM-004 | App roles come only from an explicit mapping of identity provider roles. Unmapped roles grant nothing, and actions are refused when the user lacks the required role. | High |
 | CORE-IAM-005 | The time of the user's last interactive authentication is available to later controls, so that electronic signatures can require recent re-authentication. | High |
 
+## Electronic signatures
+
+| ID | Requirement | Risk |
+| --- | --- | --- |
+| CORE-SIG-001 | Each signature records the signer's stable ID, printed name, username, the server date and time, and the meaning of the signature, and can be displayed in human-readable form with all of these (21 CFR 11.50). | High |
+| CORE-SIG-002 | A signature applies to the exact record version the signer was shown; signing is refused if the record has changed since. | High |
+| CORE-SIG-003 | Signing requires interactive authentication at the identity provider within the preceding 5 minutes (configurable), enforced by both the application and the database. A stale login receives a step-up challenge (RFC 9470). | High |
+| CORE-SIG-004 | A signature is shown as applying to the current record only while the record's content hash matches the signed content. Any later change, including one made behind the controls, ends that. | High |
+| CORE-SIG-005 | Signatures are bound to record content by SHA-256 hash and cannot be transferred to another record or version without detection (21 CFR 11.70). | High |
+| CORE-SIG-006 | A person may not sign the same record version with mutually exclusive meanings (by default Reviewed and Approved), or sign the same version twice with the same meaning. | High |
+| CORE-SIG-007 | Each signature meaning requires a configured app role (by default Reviewer for Reviewed and Approver for Approved). | High |
+| CORE-SIG-008 | Every signing event is written to the audit trail. Signatures can be created only through the signing function and cannot be altered or deleted. | High |
+| CORE-SIG-009 | Deleted records cannot be signed, and only configured signature meanings are accepted. | Not high |
+
 ## Known limits
 
 - A database superuser can bypass triggers. The hash chain makes that tampering detectable,
@@ -47,3 +61,8 @@ Every requirement is tested by at least one automated test tagged with its ID. R
   which takes the actor from the validated token. Code review and the module's own validation
   must confirm this.
 - Session inactivity locking is a front-end control and is not yet implemented.
+- The database trusts the signer's name and authentication time passed by the application from
+  the validated token. It enforces the freshness window against its own clock.
+- Each client must certify to FDA that its electronic signatures are legally binding
+  (21 CFR 11.100(c)) and maintain procedures holding users accountable for their signatures
+  (11.10(j)). These are client obligations, not software controls.

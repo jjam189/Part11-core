@@ -37,6 +37,12 @@ def audited_transaction(
     """
     if actor is None or not actor.strip():
         raise AuditContextError("an authenticated actor is required")
+    if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
+        # Nesting inside an open transaction would let the attribution outlive this block
+        # and attach to later writes in the outer transaction.
+        raise AuditContextError(
+            "commit or roll back the open transaction before starting an audited one"
+        )
 
     with conn.transaction():
         conn.execute("SELECT set_config('part11.actor', %s, true)", (actor.strip(),))

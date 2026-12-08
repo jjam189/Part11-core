@@ -4,10 +4,11 @@ A reusable 21 CFR Part 11 foundation for GMP-adjacent tools, built on PostgreSQL
 Controls are enforced in the database, so no application bug or future feature can bypass
 them.
 
-**Status:** increments 1 and 2 of 8 (audit trail, versioned records, identity). Not yet
+**Status:** increments 1 to 3 of 8 (audit trail, versioned records, identity, electronic
+signatures). Not yet
 validated; not for GMP use.
 
-## What increments 1 and 2 provide
+## What increments 1 to 3 provide
 
 - **Audit trail.** Every insert, update and soft delete on a registered table writes an audit
   entry with user, server timestamp, old and new values, record version and reason for change.
@@ -21,6 +22,23 @@ validated; not for GMP use.
 - **Identity.** Requests are authenticated with access tokens from the client's identity
   provider (Microsoft Entra ID by default, Okta supported). The audit actor is the user's
   directory ID from the validated token, and app roles come from an explicit role mapping.
+- **Electronic signatures.** Signatures bind a person, a meaning and an exact record version
+  by content hash. Signing requires a login within the last 5 minutes, enforces separation
+  of duties between Reviewed and Approved, and is itself written to the audit trail.
+
+## Signing a record
+
+```python
+@app.post("/em-results/{rid}/signatures")
+def sign(rid: str, body: SignRequest, user: Principal = Depends(part11.current_user)):
+    return {"id": part11.sign(user, "public.em_result", rid, body.version, body.meaning)}
+```
+
+If the user's last login is older than 5 minutes, the API answers 401 with
+`WWW-Authenticate: Bearer error="insufficient_user_authentication", max_age="300"`. The front
+end then sends the user back to Entra ID with `prompt=login` and retries with the new token.
+`record_signatures()` returns each signature with its 21 CFR 11.50 manifestation text and
+whether it still applies to the record's current content.
 
 ## Entra ID setup per client
 
@@ -87,7 +105,7 @@ that provide its evidence and their results.
 
 1. Versioned records and hash-chained audit trail (done)
 2. Identity provider sign-in and role mapping (done)
-3. Electronic signatures with forced re-authentication and content hashing
+3. Electronic signatures with forced re-authentication and content hashing (done)
 4. Workflow state machine and separation of duties
 5. PDF and CSV exports with signatures and audit history
 6. Terraform templates and installation checklist

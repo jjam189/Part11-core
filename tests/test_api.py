@@ -88,3 +88,67 @@ def test_audit_actor_comes_from_token_not_request_body(client, app_conn):
         ).fetchall()
     ]
     assert actors == [USER_OID, USER_OID]
+
+
+class SignRequest(BaseModel):
+    version: int
+    meaning: str
+
+
+def build_signing_app(dsn: str) -> FastAPI:
+    part11 = Part11(validator=validator(), dsn=dsn)
+    app = FastAPI()
+
+    @app.post("/em-results")
+    def create(user: Principal = Depends(part11.require_role("Reviewer"))):
+        with part11.audited(user) as conn:
+            rid = conn.execute(
+                "INSERT INTO em_result (location, cfu) VALUES ('Room 101', 0) RETURNING id"
+            ).fetchone()[0]
+        return {"id": str(rid)}
+
+    @app.post("/em-results/{rid}/signatures")
+    def sign(rid: str, body: SignRequest, user: Principal = Depends(part11.current_user)):
+        return {"id": part11.sign(user, "public.em_result", rid, body.version, body.meaning)}
+
+    return app
+
+
+@pytest.fixture()
+def signing_client(database):
+    dsn = _dsn_with(dbname=database, user=APP_ROLE, password=APP_PASSWORD)
+    return TestClient(build_signing_app(dsn))
+
+
+@pytest.mark.req("CORE-SIG-003")
+def test_stale_login_gets_step_up_challenge(signing_client):
+    import time as _time
+
+    rid = signing_client.post("/em-results", headers=auth(make_token())).json()["id"]
+    stale = make_token(auth_time=int(_time.time()) - 3600)
+    r = signing_client.post(
+        f"/em-results/{rid}/signatures", headers=auth(stale), json={"version": 1, "meaning": "REVIEWED"}
+    )
+    assert r.status_code == 401
+    challenge = r.headers["www-authenticate"]
+    assert 'error="insufficient_user_authentication"' in challenge
+    assert 'max_age="300"' in challenge
+
+    fresh = make_token()
+    r = signing_client.post(
+        f"/em-results/{rid}/signatures", headers=auth(fresh), json={"version": 1, "meaning": "REVIEWED"}
+    )
+    assert r.status_code == 200
+
+
+@pytest.mark.req("CORE-SIG-002", "CORE-SIG-007")
+def test_signing_errors_map_to_http_status(signing_client):
+    rid = signing_client.post("/em-results", headers=auth(make_token())).json()["id"]
+    r = signing_client.post(
+        f"/em-results/{rid}/signatures", headers=auth(make_token()), json={"version": 5, "meaning": "REVIEWED"}
+    )
+    assert r.status_code == 409
+    r = signing_client.post(
+        f"/em-results/{rid}/signatures", headers=auth(make_token()), json={"version": 1, "meaning": "APPROVED"}
+    )
+    assert r.status_code == 403

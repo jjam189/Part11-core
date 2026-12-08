@@ -75,12 +75,14 @@ def database():
 @pytest.fixture()
 def owner_conn(database):
     """Connection as the schema owner (a superuser in tests). Used only to simulate tampering."""
-    with psycopg.connect(_dsn_with(dbname=database)) as conn:
+    with psycopg.connect(_dsn_with(dbname=database), autocommit=True) as conn:
         yield conn
 
 
 @pytest.fixture()
 def app_conn(database):
     """Connection as the application role, the way the app will connect in production."""
-    with psycopg.connect(_dsn_with(dbname=database, user=APP_ROLE, password=APP_PASSWORD)) as conn:
+    with psycopg.connect(
+        _dsn_with(dbname=database, user=APP_ROLE, password=APP_PASSWORD), autocommit=True
+    ) as conn:
         yield conn

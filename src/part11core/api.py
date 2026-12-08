@@ -27,6 +27,12 @@ import psycopg
 from fastapi import Depends, HTTPException, Request, status
 
 from part11core.db import audited_transaction
+from part11core.signatures import (
+    DEFAULT_SIGNING_ROLES,
+    ReauthenticationRequired,
+    SignatureRejected,
+    sign_record,
+)
 from part11core.identity import (
     AuthenticationError,
     AuthorizationError,
@@ -39,9 +45,10 @@ __all__ = ["Part11", "Principal"]
 
 
 class Part11:
-    def __init__(self, validator: TokenValidator, dsn: str):
+    def __init__(self, validator: TokenValidator, dsn: str, signing_roles=DEFAULT_SIGNING_ROLES):
         self.validator = validator
         self.dsn = dsn
+        self.signing_roles = signing_roles
 
     def current_user(self, request: Request) -> Principal:
         header = request.headers.get("Authorization", "")
@@ -77,3 +84,40 @@ class Part11:
         with psycopg.connect(self.dsn) as conn:
             with audited_transaction(conn, actor=user.actor, reason=reason):
                 yield conn
+
+    def sign(
+        self,
+        user: Principal,
+        table: str,
+        record_id: str,
+        expected_version: int,
+        meaning: str,
+        comment: str | None = None,
+    ) -> str:
+        """Apply an electronic signature, translating refusals into HTTP responses.
+
+        A stale login returns 401 with an RFC 9470 step-up challenge, telling the front end
+        to send the user back to the identity provider with ``prompt=login`` and
+        ``max_age=0`` before retrying.
+        """
+        with psycopg.connect(self.dsn) as conn:
+            try:
+                return sign_record(
+                    conn, user, table, record_id, expected_version, meaning, comment,
+                    signing_roles=self.signing_roles,
+                )
+            except ReauthenticationRequired as exc:
+                raise HTTPException(
+                    status.HTTP_401_UNAUTHORIZED,
+                    str(exc),
+                    headers={
+                        "WWW-Authenticate": (
+                            'Bearer error="insufficient_user_authentication", '
+                            f'error_description="{exc}", max_age="{exc.max_age}"'
+                        )
+                    },
+                ) from None
+            except AuthorizationError as exc:
+                raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
+            except SignatureRejected as exc:
+                raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None

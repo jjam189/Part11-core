@@ -153,3 +153,14 @@ def test_timestamp_comes_from_database_server_clock(app_conn):
         "SELECT pg_get_function_identity_arguments('part11.write_audit'::regproc)"
     ).fetchone()[0]
     assert "timestamp" not in args
+
+
+@pytest.mark.req("CORE-AUD-002")
+def test_audited_block_cannot_nest_inside_open_transaction(database):
+    from tests.conftest import APP_PASSWORD, APP_ROLE, _dsn_with
+
+    with psycopg.connect(_dsn_with(dbname=database, user=APP_ROLE, password=APP_PASSWORD)) as conn:
+        conn.execute("SELECT 1")  # opens an implicit transaction
+        with pytest.raises(AuditContextError, match="open transaction"):
+            with audited_transaction(conn, USER):
+                pass
