@@ -36,10 +36,13 @@ def audited_transaction(
     """
     if actor is None or not actor.strip():
         raise AuditContextError("an authenticated actor is required")
-    if len(actor.strip()) > 256:
-        raise AuditContextError("actor identifier is too long")
-    if reason is not None and reason.strip() and not 5 <= len(reason.strip()) <= 2000:
-        raise AuditContextError("a reason for change must be 5 to 2000 characters")
+    if len(actor.strip()) > 256 or _has_control_chars(actor):
+        raise AuditContextError("actor identifier is too long or contains control characters")
+    if reason is not None and reason.strip():
+        if not 5 <= len(reason.strip()) <= 2000:
+            raise AuditContextError("a reason for change must be 5 to 2000 characters")
+        if _has_control_chars(reason):
+            raise AuditContextError("a reason for change cannot contain control characters")
     if conn.info.transaction_status != TransactionStatus.IDLE:
         # Nesting inside an open transaction would let the attribution outlive this block
         # and attach to later writes in the outer transaction.
@@ -48,11 +51,18 @@ def audited_transaction(
         )
 
     with conn.transaction():
+        # The transaction ID stamp lets the database refuse an attribution left over from an
+        # earlier transaction or set for the whole session (CORE-AUD-002).
         conn.execute(
-            "SELECT set_config('part11.actor', %s, true), set_config('part11.reason', %s, true)",
+            "SELECT set_config('part11.actor', %s, true), set_config('part11.reason', %s, true),"
+            " set_config('part11.txid', txid_current()::text, true)",
             (actor.strip(), (reason or "").strip()),
         )
         yield conn
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in text)
 
 
 def verify_audit_chain(conn: psycopg.Connection) -> list[ChainProblem]:

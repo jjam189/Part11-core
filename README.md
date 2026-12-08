@@ -1,30 +1,50 @@
 # part11-core
 
 A reusable 21 CFR Part 11 foundation for GMP-adjacent tools, built on PostgreSQL and Python.
-Controls are enforced in the database, so no application bug or future feature can bypass
-them.
+Controls are enforced in the database, so application code cannot bypass them. A database
+administrator can; against that threat the design aims for detection rather than
+prevention, as described under "Verification" and in REQUIREMENTS.md, "Known limits".
 
 **Status:** increments 1 to 3 of 8 (audit trail, versioned records, identity, electronic
-signatures). Not yet
-validated; not for GMP use.
+signatures), plus the 0.4.0 audit and red-team hardening. **Not validated; not for GMP use.**
+See [docs/PART11_MATRIX.md](docs/PART11_MATRIX.md) for the clause-by-clause status.
 
-## What increments 1 to 3 provide
+## What it provides
 
 - **Audit trail.** Every insert, update and soft delete on a registered table writes an audit
   entry with user, server timestamp, old and new values, record version and reason for change.
-- **Attribution and reasons.** Writes fail without an attributed user; changes and deletions
-  fail without a reason.
-- **Append-only.** The application role can only read the audit log, and triggers block
-  update, delete and truncate for every user.
-- **Hash chain.** Each entry stores the SHA-256 hash of the previous one.
-  `verify_audit_chain()` detects altered, removed or reordered entries.
+- **Attribution and reasons.** Writes fail unless a user is attributed in the current
+  transaction; changes and deletions fail without a reason of at least 5 characters.
+- **Append-only.** The application role can only read the audit log. Triggers that fire in
+  every session mode block update, delete and truncate while they are enabled.
+- **Hash chain.** Each entry stores the SHA-256 hash of the previous one, with gapless IDs.
 - **Versioned records.** No hard deletes; versions are set by the database.
-- **Identity.** Requests are authenticated with access tokens from the client's identity
-  provider (Microsoft Entra ID by default, Okta supported). The audit actor is the user's
-  directory ID from the validated token, and app roles come from an explicit role mapping.
+- **Identity.** Requests are authenticated with delegated user access tokens from the
+  client's identity provider (Microsoft Entra ID by default, Okta supported). The audit actor
+  is the user's directory ID from the validated token, and app roles come from an explicit
+  role mapping.
 - **Electronic signatures.** Signatures bind a person, a meaning and an exact record version
-  by content hash. Signing requires a login within the last 5 minutes, enforces separation
-  of duties between Reviewed and Approved, and is itself written to the audit trail.
+  by content hash. Each signature requires its own fresh login, separation of duties between
+  Reviewed and Approved holds even under simultaneous signing, and every signing is audited.
+
+## Verification
+
+Run these on a schedule and on demand (for example before an inspection). Each returns an
+empty list when everything is intact.
+
+| Check | What it detects |
+| --- | --- |
+| `verify_audit_chain(conn)` | Altered, removed, reordered or skipped audit entries (in the database). |
+| `integrity.verify_chain_independently(conn)` | The same, recomputed in Python, so a replaced database verifier cannot hide anything. |
+| `anchors.verify_anchors(conn, store.load())` | Any rewrite of history up to the most recent external anchor. |
+| `review.verify_records(conn)` | Live data that differs from its audited state, unaudited rows, hard-deleted records, missing or forged signatures. |
+| `review.verify_controls(conn)` | Missing or weakened triggers, foreign triggers, rules, excess privileges, unpinned functions, temporary-object rights, invalid settings. |
+| `integrity.verify_function_integrity(conn)` | Any core database function replaced, altered, added or removed, against the manifest shipped in the package. |
+
+After an approved schema change to a regulated table, record it in the audit trail with
+`review.rebaseline_table(conn, table)` inside an audited transaction, with the change control
+reference as the reason. After any migration change, regenerate the function manifest with
+`scripts/build_manifest.py` and commit it with the migration.
 
 ## Signing a record
 

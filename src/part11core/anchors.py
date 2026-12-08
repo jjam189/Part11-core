@@ -90,6 +90,12 @@ def verify_anchors(conn: psycopg.Connection, anchors: list[Anchor]) -> list[Chai
         elif stored[a.entry_id] != a.row_hash:
             problems.append(ChainProblem(a.entry_id, "anchored entry was rewritten after it was anchored"))
 
+    # Recompute the chain in Python too: a superuser could edit an anchored entry's content
+    # and swap the database's verifier or hash function so the edit looks clean.
+    from part11core.integrity import verify_chain_independently
+
+    problems.extend(verify_chain_independently(conn))
+
     head = audit_chain_head(conn)
     newest_anchor = max(ids)
     if head is None or head[0] < newest_anchor:

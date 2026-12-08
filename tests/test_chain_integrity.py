@@ -65,8 +65,9 @@ def test_removed_entry_is_detected(app_conn, owner_conn):
     build_history(app_conn)
     tamper(owner_conn, "DELETE FROM part11.audit_log WHERE id = 2")
     problems = verify_audit_chain(app_conn)
-    assert [p.entry_id for p in problems] == [3]
-    assert "missing" in problems[0].problem
+    assert {p.entry_id for p in problems} == {3}
+    assert any("not consecutive" in p.problem for p in problems)
+    assert any("missing" in p.problem for p in problems)
 
 
 @pytest.mark.req("CORE-AUD-006")

@@ -1,0 +1,25 @@
+{
+  "functions": {
+    "part11.audit_chain_head()": "e69bceccece3da9a4c7276092c8ced75d005a6ee4f23de6b7393935e36585d99",
+    "part11.audit_row_hash(text,bigint,timestamp with time zone,text,text,text,text,text,integer,jsonb,jsonb)": "5551942caa8a438de11a77adbaf106a6b3c9d46ab2919cbf432457e8b06ab39f",
+    "part11.config_after_change()": "8c6fbe5eb24243211f159703f49159526b4dd7dc7a1b268fc0a4e8dc23e765de",
+    "part11.content_hash(jsonb)": "c1c81c6b6cf7fa02630efcbc3c5d1287cb0d5c28c50f7931d40ed69023e973e8",
+    "part11.current_actor()": "39b93b8cae355e9877666d312124d58af1281d2747ee663d8770396ce08d61f5",
+    "part11.genesis_hash()": "af0e3e26a71390455282d82577e057acd9cf0328c4610fd7aad020ba22ab87bf",
+    "part11.rebaseline_table(regclass)": "936bbc178e2cd00bde9a74aaf0ff26be334f0b9de6b909a2177c4d668bd59aa9",
+    "part11.record_signatures(regclass,text)": "00e60580fcd15da91cf97fae5bd1fc8a7a6d6d6bdac050856b4d8ad8a2c6a603",
+    "part11.register_table(regclass)": "d9ad05905b31453f431137898d77187ce7eed5e10d00c2bc83ada655226e5760",
+    "part11.regulated_after_write()": "4679d2a09f24d25ba2424dcbc7bc60fc682cb383a056a06be373b955f080737a",
+    "part11.regulated_before_write()": "1f38c733bfb617002014c3b041a495162babe7e227a3a53b8471668a49c0e4f1",
+    "part11.regulated_reject_delete()": "41fb9d5ddaa5179cf7b71afc5ff05dd5376d84868eeb9049d951de74b6d8e6f3",
+    "part11.reject_audit_change()": "8b0d7c470efa69f1fade3663b28708bc71c0b8f38c838a4eb15104f0b308bade",
+    "part11.setting_int(text)": "ecc9fcfdfc63e63501e33abad07c372006b02fa577f336601f93aebcb47771f9",
+    "part11.sign_record(regclass,text,integer,text,text,text,timestamp with time zone,text)": "393400ca266fee73c9cadc981f5b52940050b71b4388b73a8595e9773f88a344",
+    "part11.signature_insert_guard()": "3f2390a015ac88ba80b5d3ed24c212f8f85665e7a9467496a059bde8913bd274",
+    "part11.verify_audit_chain()": "7634efb97bf82f44058fcec65c3d9bfd945723c432149e4276ffa04fbbda1235",
+    "part11.verify_controls()": "445e4d4b2baeccbe6838c2b81953319d689a3b24334409362692f6a06ec48bf3",
+    "part11.verify_records()": "b113057c09799d4f0bbf00378ee06fbbd0250fdb13a1a141cdc3e57872cda083",
+    "part11.write_audit(text,text,text,integer,jsonb,jsonb)": "53256e8a6226a13890dfa9e5d12fc3831b9cacaa9596e3936d8474d81d8ed578"
+  },
+  "version": "0.4.0"
+}

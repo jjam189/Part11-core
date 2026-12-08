@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.4.0 (FDA-style audit and red-team hardening)
+
+Two reviews of 0.3.1: a clause-by-clause audit against 21 CFR Part 11, then five independent
+red-team agents (audit trail tampering, electronic signatures, identity and API, database
+privilege escalation, and a documentation audit). Every finding below was reproduced with a
+working attack before it was fixed, and each has a regression test that the attack now fails.
+Fixes ship as new migrations 003 and 004, so the migration ledger shows exactly what changed.
+
+### Findings fixed
+
+| Severity | Source | Finding | Fix |
+| --- | --- | --- | --- |
+| Critical | Red team (privilege escalation, signatures) | The application role could make `record_signatures` run its own code with the schema owner's privileges through a temporary view, then forge audit entries that verified clean, hard-delete records and disable controls without trace. | Privileged functions run dynamic SQL only on registry-resolved tables; the application role can no longer create temporary objects; no core function is executable by PUBLIC (004). |
+| High | Audit | One login could be used for any number of signatures (11.200(a)(1)). | One signature per authentication event, in whole seconds (003, 004). |
+| High | Audit | Signing failed open if its settings were deleted or invalid. | Signing is disabled until settings are valid (003). |
+| High | Audit | Application-only tokens and ID tokens were accepted as users. | Only delegated user access tokens with the required scope (CORE-IAM-006). |
+| High | Audit | A superuser who recomputed every hash after an edit passed the chain check. | External anchoring with independent recomputation in Python (CORE-AUD-009, CORE-AUD-012). |
+| High | Audit | Controls could be bypassed with `session_replication_role = replica`. | All control triggers fire ALWAYS (003). |
+| High | Red team (audit trail, documentation) | Attribution could be set for a whole session or through connection options and carried into later transactions. | The database requires a transaction ID stamp set in the current transaction (004). |
+| High | Red team (signatures, documentation) | Two simultaneous signings let one person both review and approve a version. | Signing locks the record row, serializing signers (004). |
+| High | Red team (audit trail) | Data changed behind the controls, or by DDL, was never checked against the audit trail. | `verify_records` reconciles live data with the audit trail; `rebaseline_table` records approved schema changes (CORE-AUD-011). |
+| High | Red team (audit trail) | A superuser could swap the database verifier or hash function to hide an edit. | Independent chain verification in Python and a shipped function fingerprint manifest (CORE-AUD-012, CORE-SYS-006). |
+| High | Red team (documentation) | The schema owner could insert a signature directly, without disabling any trigger. | Signatures can be inserted only through `sign_record`; owner trust boundary documented (004). |
+| Medium | Red team (signatures) | Signature verification depended on the reader's time zone, and a float tamper could be hidden by the reader's display settings. | All rendering and hashing functions pin their session settings (CORE-SIG-011). |
+| Medium | Red team (audit trail) | A deleted signature was not detected. | `verify_records` checks signatures against SIGN entries in both directions. |
+| Medium | Red team (audit trail) | A numeric record ID could be changed by reformatting (1 to 1.000). | IDs compared by text form; only types with one text form can be registered (004). |
+| Medium | Red team (documentation, signatures) | Renaming a regulated table split its history and detached signatures. | Audit entries use the registered name; renames are reported (CORE-REC-006). |
+| Medium | Red team (documentation) | Registry rows could be deleted to hide removed controls. | Registry is append-only; audited tables that lose registration are reported. |
+| Medium | Red team (identity) | An attacker-chosen JWT `kid` could forge lines in the security log. | Logged text is escaped (CORE-SYS-004). |
+| Medium | Audit | `register_table` accepted tables whose id was not the primary key. | Structure, types, inheritance and temporary tables all checked (CORE-REC-005). |
+| Low | Red team (audit trail) | Control characters in actor or reason could shift the hash field boundaries. | Control characters refused in Python and by database constraints. |
+| Low | Red team (identity) | Malformed claims (padded actor, odd role shapes, `idtyp: "App"`, non-numeric `auth_time`) were normalized or crashed with a 500. | Refused as authentication failures; unexpected role shapes grant nothing. |
+| Low | Red team (identity) | 403 responses named the required role. | Generic 403 body; detail goes to the security log. |
+| Low | Red team (documentation) | Gaps in entry IDs created through the chain state went unreported. | Chain verification requires consecutive IDs from 1. |
+| Low | Red team (documentation) | Remote database connections could be unencrypted. | The API requires TLS for any non-local database host (CORE-SYS-007). |
+
+### Documentation corrected
+
+- REQUIREMENTS.md now lists every tested requirement (42), and a test fails if a requirement
+  has no test or a test cites an undocumented requirement.
+- Claims that overstated the controls were corrected: the README no longer says nothing can
+  bypass them, the signing window states its clock-skew allowance, and CORE-SIG-003 no longer
+  says the application enforces the window (only the database does).
+- New docs/PART11_MATRIX.md maps every Part 11 clause to a control, a later increment, or a
+  client obligation, so no clause is silently missing.
+- Known limits now state the schema owner trust boundary, the anchoring window, the effect
+  of schema changes, and the dependence on directory records for attributability.
+
 ## 0.3.1 (quality review)
 
 A full review of increments 1 to 3, conducted as a QA head would before validation. No version

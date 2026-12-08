@@ -56,7 +56,7 @@ def record_history(conn: psycopg.Connection, table: str, record_id: str) -> list
     entries = []
     for entry_id, at, actor, action, reason, version, old, new in rows:
         changes: tuple[FieldChange, ...] = ()
-        if action in ("INSERT", "UPDATE", "SOFT_DELETE"):
+        if action in ("INSERT", "UPDATE", "SOFT_DELETE", "SCHEMA"):
             old = old or {}
             changes = tuple(
                 FieldChange(k, old.get(k), new.get(k))
@@ -71,3 +71,28 @@ def verify_controls(conn: psycopg.Connection) -> list[ControlProblem]:
     """Return every problem with the database controls. An empty list means all intact."""
     rows = conn.execute("SELECT object_name, problem FROM part11.verify_controls()").fetchall()
     return [ControlProblem(r[0], r[1]) for r in rows]
+
+
+@dataclass(frozen=True)
+class RecordProblem:
+    table_name: str
+    record_id: str
+    problem: str
+
+
+def verify_records(conn: psycopg.Connection) -> list[RecordProblem]:
+    """Reconcile live data with the audit trail (CORE-AUD-011).
+
+    Reports rows that differ from their newest audited state, rows with no audit entry,
+    audited records missing from their table, and signatures that do not match their SIGN
+    entries in either direction. An empty list means data and audit trail agree.
+    """
+    rows = conn.execute("SELECT table_name, record_id, problem FROM part11.verify_records()").fetchall()
+    return [RecordProblem(r[0], r[1], r[2]) for r in rows]
+
+
+def rebaseline_table(conn: psycopg.Connection, table: str) -> int:
+    """Record an approved schema change in the audit trail. Call inside ``audited_transaction``
+    as the schema owner, with the change control reference as the reason. Returns the number
+    of records rebaselined."""
+    return conn.execute("SELECT part11.rebaseline_table(%s::regclass)", (table,)).fetchone()[0]

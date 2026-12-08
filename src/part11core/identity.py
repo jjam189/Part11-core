@@ -40,6 +40,7 @@ class IdentityConfig:
     username_claim: str = "preferred_username"
     tenant_id: str | None = None         # Entra: must match the "tid" claim when set
     required_scope: str | None = None    # delegated scope the token must carry, if set
+    allowed_client_ids: frozenset[str] | None = None  # if set, only these client apps (azp)
     role_map: Mapping[str, str] = field(default_factory=dict)  # IdP role value -> app role;
                                                                # empty grants no roles
 
@@ -113,7 +114,16 @@ class TokenValidator:
         self._resolve_key = key_resolver or jwks_key_resolver(config.jwks_url)
 
     def validate(self, token: str) -> Principal:
-        """Validate a bearer access token and return the principal. Raises AuthenticationError."""
+        """Validate a bearer access token and return the principal. Raises AuthenticationError,
+        and only AuthenticationError, for any token that is not accepted."""
+        try:
+            return self._validate(token)
+        except AuthenticationError:
+            raise
+        except Exception as exc:  # malformed claims must fail closed as an authentication error
+            raise AuthenticationError(f"token rejected: {type(exc).__name__}") from None
+
+    def _validate(self, token: str) -> Principal:
         if not token:
             raise AuthenticationError("missing bearer token")
         cfg = self.config
@@ -144,7 +154,10 @@ class TokenValidator:
         iat, exp = _int_or_none(claims.get("iat")), _int_or_none(claims.get("exp"))
         if iat is None or exp is None or exp - iat > MAX_TOKEN_LIFETIME_SECONDS:
             raise AuthenticationError("token lifetime exceeds the allowed maximum")
-        auth_time = _int_or_none(claims.get("auth_time"))
+        raw_auth_time = claims.get("auth_time")
+        auth_time = _int_or_none(raw_auth_time)
+        if raw_auth_time is not None and (auth_time is None or isinstance(raw_auth_time, bool)):
+            raise AuthenticationError("auth_time claim is not a valid timestamp")
         if auth_time is not None and auth_time > iat + CLOCK_SKEW_SECONDS:
             raise AuthenticationError("token claims an authentication after it was issued")
 
@@ -154,17 +167,26 @@ class TokenValidator:
         # CORE-IAM-006: only delegated access tokens issued to a person. Application-only
         # tokens and ID tokens carry no delegated scopes ("scp") and are refused, so neither
         # a service principal nor a replayed sign-in token can act as a user.
-        if claims.get("idtyp") == "app":
+        idtyp = claims.get("idtyp")
+        if idtyp is not None and (not isinstance(idtyp, str) or idtyp.lower() != "user"):
             raise AuthenticationError("application tokens cannot act as a user")
         scopes = _scopes(claims.get("scp"))
         if not scopes:
             raise AuthenticationError("token carries no delegated scopes; a user access token is required")
         if cfg.required_scope is not None and cfg.required_scope not in scopes:
             raise AuthenticationError(f"token lacks the required scope {cfg.required_scope!r}")
+        if cfg.allowed_client_ids is not None:
+            client = claims.get("azp", claims.get("appid"))
+            if client not in cfg.allowed_client_ids:
+                raise AuthenticationError("token was issued to a client application that is not allowed")
 
         actor = claims.get(cfg.actor_claim)
         if not isinstance(actor, str) or not actor.strip():
             raise AuthenticationError(f"token has no {cfg.actor_claim!r} claim to identify the user")
+        # Refuse rather than normalize: the audit trail must record exactly the identity the
+        # identity provider asserted (CORE-IAM-003).
+        if actor != actor.strip() or len(actor) > 256 or not actor.isprintable():
+            raise AuthenticationError(f"the {cfg.actor_claim!r} claim is not a valid identifier")
 
         name = claims.get(cfg.name_claim)
         printed_name = name.strip() if isinstance(name, str) and name.strip() else None
@@ -187,7 +209,12 @@ def map_roles(raw: Any, role_map: Mapping[str, str]) -> frozenset[str]:
     """
     if raw is None or not role_map:
         return frozenset()
-    values: Iterable[Any] = [raw] if isinstance(raw, str) else raw
+    if isinstance(raw, str):
+        values: Iterable[Any] = [raw]
+    elif isinstance(raw, list):
+        values = raw
+    else:
+        return frozenset()  # unexpected shapes (dict, number) grant nothing
     return frozenset(role_map[v] for v in values if isinstance(v, str) and v in role_map)
 
 

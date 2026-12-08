@@ -45,8 +45,28 @@ __all__ = ["Part11", "Principal"]
 security_log = logging.getLogger("part11core.security")
 
 
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
+_TLS_MODES = {"require", "verify-ca", "verify-full"}
+
+
+def check_dsn_security(dsn: str) -> None:
+    """Refuse a database connection that could travel unencrypted over a network.
+
+    Unix sockets and loopback addresses are allowed without TLS; any other host must use
+    sslmode require, verify-ca or verify-full (verify-full recommended in production).
+    """
+    params = psycopg.conninfo.conninfo_to_dict(dsn)
+    hosts = [h for h in str(params.get("host", "")).split(",") if h]
+    remote = [h for h in hosts if not h.startswith("/") and h not in _LOCAL_HOSTS]
+    if remote and params.get("sslmode") not in _TLS_MODES:
+        raise ValueError(
+            f"database host {remote[0]!r} needs sslmode=verify-full (or require/verify-ca)"
+        )
+
+
 class Part11:
     def __init__(self, validator: TokenValidator, dsn: str, signing_roles=DEFAULT_SIGNING_ROLES):
+        check_dsn_security(dsn)
         self.validator = validator
         self.dsn = dsn
         self.signing_roles = signing_roles
@@ -55,7 +75,7 @@ class Part11:
         header = request.headers.get("Authorization", "")
         scheme, _, token = header.partition(" ")
         if scheme.lower() != "bearer" or not token:
-            security_log.warning("authentication failed: no bearer token (path=%s)", request.url.path)
+            security_log.warning("authentication failed: no bearer token (path=%r)", request.url.path)
             raise HTTPException(
                 status.HTTP_401_UNAUTHORIZED,
                 "bearer token required",
@@ -66,7 +86,9 @@ class Part11:
         except AuthenticationError as exc:
             # The reason is logged for investigation but not returned, so callers cannot use
             # the API to learn which check a forged token failed.
-            security_log.warning("authentication failed: %s (path=%s)", exc, request.url.path)
+            # %r escapes control characters, so attacker-supplied text (for example a JWT kid
+            # echoed in an error) cannot forge log lines.
+            security_log.warning("authentication failed: %r (path=%r)", str(exc), request.url.path)
             raise HTTPException(
                 status.HTTP_401_UNAUTHORIZED,
                 "invalid or expired token",
@@ -78,8 +100,8 @@ class Part11:
             try:
                 require_role(user, *roles)
             except AuthorizationError as exc:
-                security_log.warning("authorization refused: actor=%s %s", user.actor, exc)
-                raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
+                security_log.warning("authorization refused: actor=%r %r", user.actor, str(exc))
+                raise HTTPException(status.HTTP_403_FORBIDDEN, "forbidden") from None
             return user
 
         return dependency
@@ -113,7 +135,7 @@ class Part11:
                     signing_roles=self.signing_roles,
                 )
             except ReauthenticationRequired as exc:
-                security_log.info("signature needs re-authentication: actor=%s", user.actor)
+                security_log.info("signature needs re-authentication: actor=%r", user.actor)
                 raise HTTPException(
                     status.HTTP_401_UNAUTHORIZED,
                     str(exc),
@@ -125,8 +147,10 @@ class Part11:
                     },
                 ) from None
             except AuthorizationError as exc:
-                security_log.warning("signature refused: actor=%s %s", user.actor, exc)
-                raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from None
+                security_log.warning("signature refused: actor=%r %r", user.actor, str(exc))
+                raise HTTPException(status.HTTP_403_FORBIDDEN, "forbidden") from None
             except SignatureRejected as exc:
-                security_log.warning("signature refused: actor=%s %s", user.actor, exc)
+                # The detail goes only to an authenticated user holding the signing role, who
+                # needs it to act (for example, reload a record that changed).
+                security_log.warning("signature refused: actor=%r %r", user.actor, str(exc))
                 raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None

@@ -288,7 +288,10 @@ def test_placeholder_reason_is_refused_by_database_directly(app_conn):
     rid = new_record(app_conn)
     with pytest.raises(psycopg.errors.CheckViolation):
         with app_conn.transaction():
-            app_conn.execute("SELECT set_config('part11.actor', 'lab.tech', true), set_config('part11.reason', 'x', true)")
+            app_conn.execute(
+                "SELECT set_config('part11.actor', 'lab.tech', true), set_config('part11.reason', 'x', true),"
+                " set_config('part11.txid', txid_current()::text, true)"
+            )
             app_conn.execute("UPDATE em_result SET cfu = 9 WHERE id = %s", (rid,))
 
 

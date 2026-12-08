@@ -16,7 +16,7 @@ test = ["pytest>=8", "httpx>=0.27"]
 where = ["src"]
 
 [tool.setuptools.package-data]
-part11core = ["migrations/*.sql"]
+part11core = ["migrations/*.sql", "function_manifest.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
